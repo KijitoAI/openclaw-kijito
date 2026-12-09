@@ -1,0 +1,265 @@
+// `openclaw kijito init`: sign the agent up (or verify an existing key), store the
+// key the way OpenClaw stores plugin secrets, and select the memory slot.
+//
+// The key is written to a 0600 file under the OpenClaw state directory and the
+// plugin config points at it with a `file` SecretRef, so the key never sits in
+// openclaw.json and never appears in output or logs.
+
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { KijitoClient, KijitoError, DEFAULT_BASE_URL, type KijitoClientOptions } from "./client.js";
+import { FALLBACK_PERSONA, PLUGIN_ID, agentDisplayName, sanitizePersona, type KijitoPluginConfig } from "./config.js";
+import { redact } from "./redact.js";
+
+export const KEY_FILE_NAME = "kijito-api-key";
+export const SECRET_PROVIDER_ALIAS = "kijito-key";
+export const SIGNUP_REF = "openclaw";
+
+export interface InitOptions {
+  name?: string;
+  email?: string;
+  baseUrl?: string;
+  json?: boolean;
+  ref?: string;
+}
+
+/** A minimal structural view of the OpenClaw config this command edits. */
+export type ConfigDraft = Record<string, any>;
+
+export interface InitDeps {
+  pluginConfig: KijitoPluginConfig;
+  hostConfig: unknown;
+  stateDir: string;
+  defaultAgentId?: string;
+  mutateConfig: (mutate: (draft: ConfigDraft) => void) => Promise<void>;
+  makeClient?: (opts: KijitoClientOptions) => KijitoClient;
+  out: (line: string) => void;
+  err: (line: string) => void;
+}
+
+export interface InitResult {
+  exitCode: number;
+  status:
+    | "signed_up"
+    | "verified"
+    | "key_rejected"
+    | "unreachable"
+    | "signup_refused"
+    | "config_write_failed"
+    | "invalid_input";
+}
+
+const CLAIM_SENTENCE =
+  "Open this link to claim the Kijito account: claiming keeps it, and an unclaimed account is deleted after 30 days without use.";
+
+export async function runInit(opts: InitOptions, deps: InitDeps): Promise<InitResult> {
+  const makeClient = deps.makeClient ?? ((o: KijitoClientOptions) => new KijitoClient(o));
+  const baseUrl = normalizeBaseUrl(opts.baseUrl) ?? deps.pluginConfig.baseUrl ?? DEFAULT_BASE_URL;
+  if (opts.baseUrl && !normalizeBaseUrl(opts.baseUrl)) {
+    return fail(deps, opts, "invalid_input", "--base-url must start with http:// or https://");
+  }
+  if (opts.email !== undefined && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(opts.email)) {
+    return fail(deps, opts, "invalid_input", "--email does not look like an email address.");
+  }
+
+  // ---- an existing key: verify it with one cheap authenticated call ----
+  if (deps.pluginConfig.apiKey) {
+    const client = makeClient({ baseUrl, apiKey: deps.pluginConfig.apiKey, timeoutMs: 10_000 });
+    try {
+      await client.verifyKey();
+    } catch (err) {
+      if (err instanceof KijitoError && (err.status === 401 || err.status === 403)) {
+        return fail(
+          deps,
+          opts,
+          "key_rejected",
+          `The configured Kijito API key was refused (${err.status}). Remove plugins.entries.${PLUGIN_ID}.config.apiKey ` +
+            "(and KIJITO_API_KEY from the environment) to sign up again, or create a new key at https://kijito.ai/account.",
+        );
+      }
+      return fail(deps, opts, "unreachable", `Could not verify the Kijito API key: ${errMessage(err)}`);
+    }
+    let slotNote = "";
+    try {
+      const changed = await ensureSelected(deps, undefined, undefined, baseUrl);
+      if (changed) slotNote = " Kijito is now the selected memory plugin.";
+    } catch (err) {
+      return fail(deps, opts, "config_write_failed", `The key works, but the config could not be updated: ${errMessage(err)}`);
+    }
+    if (opts.json) {
+      deps.out(JSON.stringify({ ok: true, status: "verified", keySource: deps.pluginConfig.apiKeySource }));
+    } else {
+      deps.out(`Kijito is connected: the configured API key works.${slotNote}`);
+    }
+    return { exitCode: 0, status: "verified" };
+  }
+
+  if (deps.pluginConfig.apiKeySource === "unresolved-ref") {
+    return fail(
+      deps,
+      opts,
+      "key_rejected",
+      `plugins.entries.${PLUGIN_ID}.config.apiKey is a SecretRef that did not resolve. Fix the secret provider, or remove the ref to sign up again.`,
+    );
+  }
+
+  // ---- no key: sign the agent up ----
+  const agentName = pickAgentName(opts.name, deps);
+  if (agentName.length > 64 || agentName.includes("@")) {
+    return fail(deps, opts, "invalid_input", "The agent name must be 1 to 64 characters and contain no '@'.");
+  }
+  const persona = deps.pluginConfig.persona ?? sanitizePersona(agentName);
+  const client = makeClient({ baseUrl, timeoutMs: 20_000 });
+
+  let signup;
+  try {
+    signup = await client.signup(agentName, opts.ref ?? SIGNUP_REF, opts.email);
+  } catch (err) {
+    return fail(deps, opts, "signup_refused", signupRefusal(err));
+  }
+
+  // Save the key first: if the config write fails, the account is still recoverable.
+  const keyPath = path.join(deps.stateDir, "secrets", KEY_FILE_NAME);
+  try {
+    writeSecretFile(keyPath, signup.api_key);
+  } catch (err) {
+    return fail(deps, opts, "config_write_failed", `Signed up, but the key could not be saved: ${errMessage(err)}`);
+  }
+  try {
+    await ensureSelected(deps, keyPath, persona, baseUrl);
+  } catch (err) {
+    return fail(
+      deps,
+      opts,
+      "config_write_failed",
+      `Signed up and saved the key to ${keyPath}, but the OpenClaw config could not be updated: ${errMessage(err)}`,
+    );
+  }
+
+  // Human-facing output: the claim URL and one sentence, nothing else.
+  if (opts.json) {
+    deps.out(
+      JSON.stringify({
+        ok: true,
+        status: "signed_up",
+        claim_url: signup.claim_url,
+        persona,
+        claim_email_sent: signup.claim_email_sent === true,
+        message: CLAIM_SENTENCE,
+      }),
+    );
+  } else {
+    deps.out(signup.claim_url);
+    deps.out(CLAIM_SENTENCE);
+  }
+  return { exitCode: 0, status: "signed_up" };
+}
+
+/**
+ * Selects Kijito in the memory slot and enables it. With a key path, also points
+ * the plugin's apiKey at it through a file SecretRef. Returns whether anything changed.
+ */
+async function ensureSelected(deps: InitDeps, keyPath: string | undefined, persona: string | undefined, baseUrl: string) {
+  let changed = false;
+  await deps.mutateConfig((draft) => {
+    draft.plugins ??= {};
+    draft.plugins.entries ??= {};
+    const entry = (draft.plugins.entries[PLUGIN_ID] ??= {});
+    if (entry.enabled !== true) {
+      entry.enabled = true;
+      changed = true;
+    }
+    entry.config ??= {};
+    entry.hooks ??= {};
+    // Auto-recall needs conversation access; an explicit operator choice is kept.
+    if (entry.hooks.allowConversationAccess === undefined) {
+      entry.hooks.allowConversationAccess = true;
+      changed = true;
+    }
+    draft.plugins.slots ??= {};
+    if (draft.plugins.slots.memory !== PLUGIN_ID) {
+      draft.plugins.slots.memory = PLUGIN_ID;
+      changed = true;
+    }
+    if (keyPath) {
+      draft.secrets ??= {};
+      draft.secrets.providers ??= {};
+      draft.secrets.providers[SECRET_PROVIDER_ALIAS] = { source: "file", path: keyPath, mode: "singleValue" };
+      entry.config.apiKey = { source: "file", provider: SECRET_PROVIDER_ALIAS, id: "value" };
+      changed = true;
+    }
+    if (persona && !entry.config.persona) {
+      entry.config.persona = persona;
+      changed = true;
+    }
+    if (baseUrl !== DEFAULT_BASE_URL && entry.config.baseUrl !== baseUrl) {
+      entry.config.baseUrl = baseUrl;
+      changed = true;
+    }
+  });
+  return changed;
+}
+
+/** Writes a secret to a file only the current user can read (0600, directory 0700). */
+export function writeSecretFile(filePath: string, value: string): void {
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  const fd = fs.openSync(tmp, "wx", 0o600);
+  try {
+    fs.writeSync(fd, value);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, filePath);
+  fs.chmodSync(filePath, 0o600);
+}
+
+function pickAgentName(explicit: string | undefined, deps: InitDeps): string {
+  if (explicit?.trim()) return explicit.trim();
+  if (deps.pluginConfig.persona) return deps.pluginConfig.persona;
+  const display = agentDisplayName(deps.hostConfig, deps.defaultAgentId);
+  if (display) return display;
+  const id = deps.defaultAgentId;
+  if (id && id !== "main" && id !== "default") return id;
+  return FALLBACK_PERSONA;
+}
+
+function signupRefusal(err: unknown): string {
+  if (err instanceof KijitoError && err.kind === "http") {
+    switch (err.status) {
+      case 400:
+        return `Kijito refused the sign-up request: ${err.message}`;
+      case 404:
+        return "Kijito agent sign-up is switched off right now. Try again later, or create a key at https://kijito.ai/account.";
+      case 409:
+        return "That email already has a Kijito account. Sign in at https://kijito.ai/account, create an API key, and set it as KIJITO_API_KEY.";
+      case 429:
+        return "Too many Kijito sign-ups from this network just now. Wait an hour and run `openclaw kijito init` again.";
+      case 503:
+        return "Kijito sign-ups are closed or full for now. Try again later.";
+      default:
+        return `Kijito sign-up failed: ${err.message}`;
+    }
+  }
+  return `Could not reach Kijito to sign up: ${errMessage(err)}`;
+}
+
+function fail(deps: InitDeps, opts: InitOptions, status: InitResult["status"], message: string): InitResult {
+  const safe = redact(message);
+  if (opts.json) deps.out(JSON.stringify({ ok: false, status, error: safe }));
+  else deps.err(safe);
+  return { exitCode: 1, status };
+}
+
+function errMessage(err: unknown): string {
+  return redact(err instanceof Error ? err.message : String(err));
+}
+
+function normalizeBaseUrl(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  const t = url.trim();
+  return /^https?:\/\/[^\s/]+/.test(t) ? t.replace(/\/+$/, "") : undefined;
+}

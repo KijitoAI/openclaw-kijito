@@ -1,0 +1,180 @@
+# Kijito memory for OpenClaw
+
+Your agent forgets everything at every reset. A decision it made an hour ago, the fix it found yesterday, the
+preference its person stated last week: gone the moment the session ends, so it asks again, re-derives again, and
+repeats mistakes it already corrected.
+
+This plugin gives an OpenClaw agent a hippocampus. It plugs [Kijito](https://kijito.ai) into OpenClaw's memory slot,
+so the agent can:
+
+- **save** one idea at a time (a decision, a fact, a preference, where work stopped);
+- **recall** it by meaning in any later session, after any reset;
+- **correct** a memory that turned out wrong, so the correction comes back instead of the old answer (the old one
+  is kept on record, marked believed-false);
+- **fade** what no longer matters.
+
+Before each turn, the plugin recalls the memories that relate to the person's message and adds them to the context,
+labelled with their ids. On the first turn of a session it adds a short catch-up (the agent's current-state note and
+recent memories).
+
+There is no sign-up page and no key to copy: `openclaw kijito init` signs the agent up itself and prints one link for
+its person to claim the account.
+
+Made by Arcada Labs.
+
+## Install
+
+```bash
+openclaw plugins install @kijito/openclaw-memory
+openclaw kijito init
+```
+
+> The package is not published yet. Until it is, install from a local build:
+> `npm run build && npm pack && openclaw plugins install npm-pack:./kijito-openclaw-memory-0.1.0.tgz`
+
+Installing selects Kijito as the memory plugin (`plugins.slots.memory: "kijito"`), replacing the default
+`memory-core`. OpenClaw asks you to approve the plugin's conversation access; auto-recall needs it to read the
+person's latest message.
+
+## Set up: `openclaw kijito init`
+
+With no key configured, `init`:
+
+1. signs the agent up with Kijito (`agent_name` = the agent's name, or `--name`);
+2. saves the API key to `~/.openclaw/secrets/kijito-api-key` (mode 0600; the folder is 0700) and points the plugin
+   config at it through a `file` SecretRef, so the key never sits in `openclaw.json` and is never printed;
+3. selects the memory slot and enables the plugin;
+4. prints the claim link and one sentence for the agent's person:
+
+```
+https://kijito.ai/claim#...
+Open this link to claim the Kijito account: claiming keeps it, and an unclaimed account is deleted after 30 days without use.
+```
+
+Claiming adds a password, recovery codes and the web dashboard, where the person can read, search and export what
+the agent saved. The agent's key keeps working.
+
+With a key already configured, `init` checks it with one cheap authenticated call instead of signing up again.
+
+Options: `--name <name>`, `--email <address>` (Kijito also emails the claim link there), `--base-url <url>`,
+`--json`.
+
+If sign-up is refused, `init` changes nothing and says why: too many sign-ups from this network (429, wait an hour),
+sign-ups closed or full (503), or the email already has an account (409: sign in at https://kijito.ai/account and
+create a key there).
+
+`openclaw kijito status` shows whether the memory slot is selected, where the key comes from (never the key) and
+whether it works.
+
+### Using a key you already have
+
+Set the environment variable `KIJITO_API_KEY`, or put a SecretRef in the plugin config:
+
+```json5
+{
+  plugins: {
+    slots: { memory: "kijito" },
+    entries: {
+      kijito: {
+        enabled: true,
+        config: { apiKey: "${KIJITO_API_KEY}" }, // or { source: "store", provider: "default", id: "KIJITO_API_KEY" }
+      },
+    },
+  },
+}
+```
+
+## Config
+
+All keys live under `plugins.entries.kijito.config`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `apiKey` | `KIJITO_API_KEY` env var | Kijito API key (`kjt_...`). A SecretRef or `${KIJITO_API_KEY}`; `init` sets a file SecretRef. |
+| `persona` | the agent's name | The name memories are filed under in Kijito. `init` pins it so renaming the agent does not split its memory. |
+| `baseUrl` | `https://api.kijito.ai` | Kijito API URL. |
+| `autoRecall` | `true` | Recall memories related to each new message and add them to the turn. |
+| `topK` | `5` | Most memories added per turn. |
+| `minScore` | `0` | Drop recalled memories scoring below this. |
+| `maxInjectChars` | `1500` | Character budget for the added memory block (about 400 tokens). |
+| `recallTimeoutMs` | `2500` | How long a turn waits for Kijito before going ahead without memory. |
+| `startupOnSessionStart` | `true` | Add a short catch-up to the first turn of each session. |
+| `startupMaxChars` | `1200` | Character budget for that catch-up. |
+| `autoCapture` | `false` | See below. |
+| `recallInSharedConversations` | `false` | See Privacy. |
+
+### Tools
+
+| Tool | What it does |
+| --- | --- |
+| `kijito_remember` | Saves one memory; optional importance 0 to 1. |
+| `kijito_recall` | Searches memory by meaning; returns memories with their ids. |
+| `kijito_get` | Returns one memory's full text and record. |
+| `kijito_correct` | Retires a wrong memory as believed-false and saves the corrected text linked to it. |
+| `kijito_fade` | Takes a memory out of recall without marking it false; recoverable. |
+| `kijito_startup` | Returns the agent's catch-up: identity, current-state note, recent memories, goals. |
+
+Kijito also serves OpenClaw's provider-neutral memory runtime, so host features that read the memory slot (the
+Gateway's `memory.search` / `memory.get` / `memory.status`, doctor, Memory Wiki) read Kijito.
+
+### Auto-capture (off by default)
+
+Kijito works best with atomic memories the agent chooses to save, not raw transcripts, and dumping conversations
+would send far more of the person's data than memory needs. So auto-capture is off. When you turn it on, it saves
+only short facts the person explicitly asks to be remembered ("remember that the staging database is on port 5433"):
+at most three per turn, each at most 280 characters, skipping anything that looks like a credential. It never sends
+the conversation.
+
+## Privacy: what is sent to Kijito, and when
+
+- **Sign-up (`init`, once):** the agent's name, the tag `openclaw`, and the email address if you pass `--email`.
+- **Before each turn (auto-recall):** the person's latest message (at most its first 1,000 characters) and the
+  persona name, to search memory. Skipped for heartbeat turns.
+- **First turn of a session:** the persona name, to fetch the catch-up.
+- **When the agent calls a tool:** exactly what the tool call carries (the memory text to save or correct, a search
+  query, a memory id).
+- **Auto-capture, only if you turn it on:** the short explicit facts described above.
+
+Nothing else: no transcripts, no files, no tool results, no system prompt.
+
+**Shared conversations.** In group chats and in turns from someone other than the agent's owner, auto-recall is
+skipped by default, so the owner's private memories are not added to a context other people can see. Set
+`recallInSharedConversations: true` to allow it. The agent can still call the tools itself.
+
+**On Kijito's side:** hosted Kijito is encrypted at rest, not operator-blind. Memory content is encrypted in storage,
+but the hosted service decrypts it to search and serve it. Kijito's security page: https://kijito.ai/docs/security.
+An account created by `init` and never claimed is deleted after 30 days without use, with everything in it.
+
+**Your key** stays on this machine in `~/.openclaw/secrets/kijito-api-key` (0600). The plugin never prints or logs
+it; error messages and logs are scrubbed of anything shaped like a Kijito key or claim secret.
+
+## Uninstall
+
+```bash
+openclaw plugins uninstall kijito
+```
+
+This resets the memory slot to `memory-core`. Memories stay in Kijito until you delete them or the account; to
+remove the saved key too, delete `~/.openclaw/secrets/kijito-api-key` and the `secrets.providers.kijito-key` entry.
+A claimed account can be exported or deleted at https://kijito.ai/account.
+
+## Development
+
+```bash
+npm install
+npm run typecheck
+npm test                 # unit tests, Kijito API mocked
+npm run test:integration # real OpenClaw, isolated home, local fake Kijito + scripted model
+npm run test:live        # ONE real round trip against api.kijito.ai; creates and deletes one account
+```
+
+The integration test expects OpenClaw at `.openclaw-test/oc/node_modules/openclaw`
+(`mkdir -p .openclaw-test/oc && cd .openclaw-test/oc && npm init -y && npm i openclaw@2026.12.6`). It sets `HOME`,
+`OPENCLAW_HOME`, `OPENCLAW_STATE_DIR` and `OPENCLAW_CONFIG_PATH` to a scratch folder, so it never touches your own
+`~/.openclaw`.
+
+Tested with OpenClaw 2026.12.6.
+
+## License
+
+Not chosen yet; see `LICENSE`.

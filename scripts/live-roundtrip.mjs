@@ -1,0 +1,174 @@
+#!/usr/bin/env node
+// ONE live round trip against production Kijito, through the plugin's own code
+// (built dist/): sign up a throwaway agent, remember → recall → correct → recall,
+// fade, auto-recall injection, then delete the account with its claim secret and
+// confirm the key is refused.
+//
+// Prints statuses only. The key and claim secret are written to 0600 files in a
+// scratch directory and never printed; the files are deleted at the end.
+//
+// Creates exactly one production account per run. Run it deliberately.
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const { KijitoClient, KijitoError, USER_AGENT } = await import(path.join(repo, "dist/client.js"));
+const { createTools } = await import(path.join(repo, "dist/tools.js"));
+const { createHooks } = await import(path.join(repo, "dist/hooks.js"));
+const { parseConfig } = await import(path.join(repo, "dist/config.js"));
+const { redact, registerSecret } = await import(path.join(repo, "dist/redact.js"));
+
+const BASE = process.env.KIJITO_LIVE_BASE_URL ?? "https://api.kijito.ai";
+const date = new Date().toISOString().slice(0, 10);
+const AGENT = `openclaw-plugin-test-${date}`;
+const PERSONA = "openclaw-plugin-test";
+
+const scratch = fs.mkdtempSync(path.join(repo, ".openclaw-test", "live-"));
+fs.chmodSync(scratch, 0o700);
+const keyFile = path.join(scratch, "key");
+const claimFile = path.join(scratch, "claim");
+
+const results = [];
+const say = (line) => console.log(redact(line));
+function check(name, ok, detail = "") {
+  results.push({ name, ok });
+  say(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  [${detail}]` : ""}`);
+}
+const textOf = (r) => r.content.map((c) => c.text).join("\n");
+
+let apiKey;
+let claimSecret;
+let deleted = false;
+let declineStatus = "not sent";
+async function decline() {
+  const resp = await fetch(`${BASE}/api/account-claim/decline`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "User-Agent": USER_AGENT },
+    body: JSON.stringify({ secret: fs.readFileSync(claimFile, "utf8") }),
+  });
+  declineStatus = String(resp.status);
+  const body = await resp.json().catch(() => ({}));
+  return resp.status === 200 && body.deleted === true;
+}
+try {
+  // ---- sign up -------------------------------------------------------------
+  const anon = new KijitoClient({ baseUrl: BASE, timeoutMs: 30_000 });
+  let signup;
+  try {
+    signup = await anon.signup(AGENT, "openclaw-test");
+  } catch (err) {
+    check("agent-signup", false, err instanceof KijitoError ? `status ${err.status} ${err.code ?? ""}` : "network");
+    throw new Error("stop");
+  }
+  apiKey = signup.api_key;
+  claimSecret = signup.claim_url.split("#")[1];
+  registerSecret(apiKey);
+  registerSecret(claimSecret);
+  fs.writeFileSync(keyFile, apiKey, { mode: 0o600 });
+  fs.writeFileSync(claimFile, claimSecret, { mode: 0o600 });
+  check("agent-signup → 201 with key + claim URL", apiKey.startsWith("kjt_") && /^https:\/\/kijito\.ai\/claim#/.test(signup.claim_url), `claim secret prefix ${claimSecret.slice(0, 4)}`);
+
+  const client = new KijitoClient({ baseUrl: BASE, apiKey, timeoutMs: 30_000 });
+  await client.verifyKey();
+  check("GET /api/auth/me with the new key → 200", true);
+
+  // ---- tools, exactly as the agent calls them --------------------------------
+  const logs = [];
+  const tools = Object.fromEntries(
+    createTools({ client: async () => client, persona: () => PERSONA, log: (l) => logs.push(l) }).map((t) => [t.name, t]),
+  );
+
+  const t0 = Date.now();
+  const startup = await tools.kijito_startup.execute("s", {});
+  check("kijito_startup (MCP tools/call) → text", startup.details.ok === true && textOf(startup).length > 0, `${textOf(startup).length} chars, ${Date.now() - t0} ms`);
+
+  const rem = await tools.kijito_remember.execute("r", {
+    content: "OpenClaw plugin live test: the release codename for the test build is BLUE HERON.",
+    importance: 0.5,
+  });
+  const origId = rem.details.id;
+  say(`      remember reply: ${textOf(rem).slice(0, 160).replace(/\n/g, " | ")}`);
+  check("kijito_remember → id", rem.details.ok === true && /^\d+$/.test(origId ?? ""), `id ${origId}`);
+
+  let t1 = Date.now();
+  const rec1 = await tools.kijito_recall.execute("q1", { query: "what is the release codename for the test build", limit: 5 });
+  const recall1Ms = Date.now() - t1;
+  check("kijito_recall finds it", rec1.details.ok === true && rec1.details.ids.includes(origId), `${rec1.details.count} results, ${recall1Ms} ms, top id ${rec1.details.ids[0]}`);
+
+  const cor = await tools.kijito_correct.execute("c", {
+    id: origId,
+    content: "OpenClaw plugin live test: the release codename for the test build is GREEN FALCON, not BLUE HERON.",
+  });
+  const newId = cor.details.id;
+  say(`      correct reply: ${textOf(cor).slice(0, 200).replace(/\n/g, " | ")}`);
+  check("kijito_correct → new id", cor.details.ok === true && /^\d+$/.test(newId ?? "") && newId !== origId, `new id ${newId}`);
+
+  t1 = Date.now();
+  const rec2 = await tools.kijito_recall.execute("q2", { query: "what is the release codename for the test build", limit: 5 });
+  const recall2Ms = Date.now() - t1;
+  check(
+    "recall after correct returns the correction, not the retired memory",
+    rec2.details.ids[0] === newId && !rec2.details.ids.includes(origId) && textOf(rec2).includes("GREEN FALCON"),
+    `ids ${rec2.details.ids.join(",")}, ${recall2Ms} ms`,
+  );
+
+  const got = await tools.kijito_get.execute("g", { id: origId });
+  check("kijito_get on the retired memory shows it retired", got.details.ok === true && /retired|believed-false|corrected/i.test(textOf(got)));
+
+  // ---- auto-recall hook against live Kijito ---------------------------------
+  const cfg = parseConfig({ apiKey, baseUrl: BASE, startupOnSessionStart: true }, {});
+  const hookLogs = [];
+  const hooks = createHooks({ cfg, client: async () => client, persona: () => PERSONA, log: (l) => hookLogs.push(l) });
+  await hooks.sessionStart({ sessionId: "live", sessionKey: "live" }, {});
+  t1 = Date.now();
+  const inj = await hooks.beforePromptBuild({ prompt: "Remind me of the test build's release codename?" }, { sessionKey: "live" });
+  const hookMs = Date.now() - t1;
+  const block = inj?.prependContext ?? "";
+  check(
+    "auto-recall injects the correction with its id (within the 2.5 s budget)",
+    block.includes(`[memory ${newId}]`) && block.includes("GREEN FALCON") && !block.includes(`[memory ${origId}]`) && block.length <= cfg.maxInjectChars + cfg.startupMaxChars + 2,
+    `${hookMs} ms, block ${block.length} chars, catch-up ${block.includes("<kijito-catch-up>") ? "present" : "absent"}, log lines ${hookLogs.length}`,
+  );
+
+  // ---- fade ---------------------------------------------------------------------
+  const rem2 = await tools.kijito_remember.execute("r2", { content: "OpenClaw plugin live test: a temporary note about a parking spot on level 3." });
+  const fadeId = rem2.details.id;
+  const fd = await tools.kijito_fade.execute("f", { id: fadeId });
+  const rec3 = await tools.kijito_recall.execute("q3", { query: "temporary note about a parking spot", limit: 5 });
+  check("kijito_fade removes a memory from recall", fd.details.ok === true && !rec3.details.ids.includes(fadeId), `faded ${fadeId}`);
+
+  check("no tool logged a failure", logs.length === 0, logs.length ? `${logs.length} lines` : "");
+
+  // ---- delete the account with its claim secret ------------------------------
+  deleted = await decline();
+  check("POST /api/account-claim/decline → deleted", deleted, `status ${declineStatus}`);
+
+  let after = "unknown";
+  try {
+    await new KijitoClient({ baseUrl: BASE, apiKey: fs.readFileSync(keyFile, "utf8"), timeoutMs: 20_000 }).verifyKey();
+    after = "200";
+  } catch (err) {
+    after = err instanceof KijitoError && err.status ? String(err.status) : "network";
+  }
+  check("the key now answers 401", after === "401", `status ${after}`);
+} catch (err) {
+  if (!(err instanceof Error && err.message === "stop")) {
+    check("live round trip ran to completion", false, redact(err instanceof Error ? err.message : String(err)));
+  }
+} finally {
+  if (claimSecret && !deleted) {
+    try {
+      deleted = await decline();
+      say(`cleanup decline: status ${declineStatus}`);
+    } catch {}
+  }
+  if (apiKey && !deleted) say("WARNING: the test account was NOT deleted; its claim secret is in the scratch claim file — decline it by hand.");
+  if (deleted) fs.rmSync(scratch, { recursive: true, force: true });
+  say(`scratch files ${fs.existsSync(scratch) ? "KEPT (account not deleted)" : "deleted"}`);
+}
+
+const passed = results.filter((r) => r.ok).length;
+console.log(`\nLIVE: ${passed} passed, ${results.length - passed} failed`);
+process.exit(results.length - passed ? 1 : 0);

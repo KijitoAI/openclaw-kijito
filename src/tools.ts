@@ -1,0 +1,223 @@
+// Agent tools. Descriptions describe what each tool does; they do not tell the
+// model how to behave (a directory review rule for tool text).
+
+import { KijitoClient, KijitoError, firstMemoryId } from "./client.js";
+import { formatRecallForTool } from "./format.js";
+import { redact } from "./redact.js";
+
+export const TOOL_NAMES = [
+  "kijito_remember",
+  "kijito_recall",
+  "kijito_get",
+  "kijito_correct",
+  "kijito_fade",
+  "kijito_startup",
+] as const;
+export type ToolName = (typeof TOOL_NAMES)[number];
+
+export interface ToolResult {
+  content: { type: "text"; text: string }[];
+  details: Record<string, unknown>;
+}
+
+export interface KijitoTool {
+  name: ToolName;
+  label: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  execute: (toolCallId: string, params: unknown, signal?: AbortSignal) => Promise<ToolResult>;
+}
+
+export interface ToolDeps {
+  /** Returns a client for the current call; rejects with a no_key KijitoError when unconfigured. */
+  client: () => Promise<KijitoClient>;
+  persona: () => string;
+  log: (line: string) => void;
+  timeoutMs?: number;
+}
+
+const ID_SCHEMA = {
+  type: "string",
+  pattern: "^\\d{1,19}$",
+  description: "Memory id, as shown in brackets in recall results, e.g. \"1234\".",
+};
+
+export function createTools(deps: ToolDeps): KijitoTool[] {
+  const timeoutMs = deps.timeoutMs ?? 15_000;
+
+  const wrap =
+    (name: ToolName, run: (p: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolResult>) =>
+    async (_id: string, params: unknown, signal?: AbortSignal): Promise<ToolResult> => {
+      const p = params && typeof params === "object" ? (params as Record<string, unknown>) : {};
+      try {
+        return await run(p, signal);
+      } catch (err) {
+        const message = err instanceof KijitoError ? err.message : `Unexpected error: ${redact(err)}`;
+        deps.log(`kijito: ${name} failed: ${redact(message)}`);
+        return {
+          content: [{ type: "text", text: `${name} did not complete. ${redact(message)}` }],
+          details: {
+            ok: false,
+            error: redact(message),
+            ...(err instanceof KijitoError ? { kind: err.kind, status: err.status, code: err.code } : {}),
+          },
+        };
+      }
+    };
+
+  const text = (t: string, details: Record<string, unknown> = {}): ToolResult => ({
+    content: [{ type: "text", text: t }],
+    details: { ok: true, ...details },
+  });
+
+  return [
+    {
+      name: "kijito_remember",
+      label: "Kijito: remember",
+      description:
+        "Saves one memory to Kijito, this agent's durable memory, and returns its id. " +
+        "A memory holds one atomic idea (a decision, a fact, a preference, or where work stopped) " +
+        "and can be recalled by meaning in later sessions, after a reset. " +
+        "Importance runs from 0 to 1: about 0.5 is ordinary useful context; 0.85 and above never fades with time.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["content"],
+        properties: {
+          content: {
+            type: "string",
+            minLength: 1,
+            maxLength: 65536,
+            description: "The memory text: one idea, with the key words first.",
+          },
+          importance: { type: "number", minimum: 0, maximum: 1, description: "0 to 1; default set by Kijito." },
+        },
+      },
+      execute: wrap("kijito_remember", async (p, signal) => {
+        const content = requireString(p, "content");
+        const importance = optionalNumber(p, "importance", 0, 1);
+        const result = await (await deps.client())
+          .remember({ content, importance, persona: deps.persona() }, { timeoutMs, signal });
+        return text(result, { id: firstMemoryId(result) });
+      }),
+    },
+    {
+      name: "kijito_recall",
+      label: "Kijito: recall",
+      description:
+        "Searches Kijito memory by meaning and returns the closest memories with their ids. " +
+        "A memory that was corrected is replaced by its correction. Long memories may be shortened; " +
+        "kijito_get returns the full text.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["query"],
+        properties: {
+          query: { type: "string", minLength: 1, maxLength: 2000, description: "What to look for, in plain words." },
+          limit: { type: "integer", minimum: 1, maximum: 20, description: "Most results to return (default 5)." },
+        },
+      },
+      execute: wrap("kijito_recall", async (p, signal) => {
+        const query = requireString(p, "query");
+        const limit = optionalNumber(p, "limit", 1, 20);
+        const items = await (await deps.client())
+          .recall({ query, limit: limit ? Math.round(limit) : 5, persona: deps.persona() }, { timeoutMs, signal });
+        return text(formatRecallForTool(items), { count: items.length, ids: items.map((i) => String(i.id)) });
+      }),
+    },
+    {
+      name: "kijito_get",
+      label: "Kijito: get",
+      description: "Returns the full text and record of one Kijito memory by id.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id"],
+        properties: { id: ID_SCHEMA },
+      },
+      execute: wrap("kijito_get", async (p, signal) => {
+        const id = requireId(p);
+        return text(await (await deps.client()).get(id, deps.persona(), { timeoutMs, signal }), { id });
+      }),
+    },
+    {
+      name: "kijito_correct",
+      label: "Kijito: correct",
+      description:
+        "Corrects a Kijito memory that turned out wrong: the old memory is retired as believed-false " +
+        "and kept for the record, and the corrected text is saved linked to it, so later recalls " +
+        "return the correction instead of the old memory. Returns the new memory's id.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id", "content"],
+        properties: {
+          id: ID_SCHEMA,
+          content: { type: "string", minLength: 1, maxLength: 65536, description: "The corrected memory text." },
+        },
+      },
+      execute: wrap("kijito_correct", async (p, signal) => {
+        const id = requireId(p);
+        const content = requireString(p, "content");
+        const result = await (await deps.client()).correct(id, { content, persona: deps.persona() }, { timeoutMs, signal });
+        return text(result, { corrected: id, id: firstMemoryId(result.replace(`[${id}]`, "")) });
+      }),
+    },
+    {
+      name: "kijito_fade",
+      label: "Kijito: fade",
+      description:
+        "Fades a Kijito memory that no longer matters: it leaves recall without being marked false, " +
+        "and it can be recovered later.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id"],
+        properties: { id: ID_SCHEMA },
+      },
+      execute: wrap("kijito_fade", async (p, signal) => {
+        const id = requireId(p);
+        return text(await (await deps.client()).fade(id, deps.persona(), { timeoutMs, signal }), { id });
+      }),
+    },
+    {
+      name: "kijito_startup",
+      label: "Kijito: catch up",
+      description:
+        "Returns this agent's Kijito catch-up: its identity note, current-state note, recent memories and goals.",
+      parameters: { type: "object", additionalProperties: false, properties: {} },
+      execute: wrap("kijito_startup", async (_p, signal) => {
+        return text(await (await deps.client()).startup(deps.persona(), { timeoutMs: Math.max(timeoutMs, 20_000), signal }));
+      }),
+    },
+  ];
+}
+
+class ParamError extends KijitoError {
+  constructor(message: string) {
+    super("invalid_input", message);
+    this.name = "ParamError";
+  }
+}
+
+function requireString(p: Record<string, unknown>, key: string): string {
+  const v = p[key];
+  if (typeof v !== "string" || !v.trim()) throw new ParamError(`'${key}' must be a non-empty string.`);
+  return v.trim();
+}
+
+function requireId(p: Record<string, unknown>): string {
+  const v = p.id;
+  const s = typeof v === "number" && Number.isSafeInteger(v) ? String(v) : typeof v === "string" ? v.trim().replace(/^\[|\]$/g, "") : "";
+  if (!/^\d{1,19}$/.test(s)) throw new ParamError("'id' must be a memory id made of digits, e.g. \"1234\".");
+  return s;
+}
+
+function optionalNumber(p: Record<string, unknown>, key: string, min: number, max: number): number | undefined {
+  const v = p[key];
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== "number" || !Number.isFinite(v) || v < min || v > max) {
+    throw new ParamError(`'${key}' must be a number from ${min} to ${max}.`);
+  }
+  return v;
+}

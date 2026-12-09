@@ -1,0 +1,252 @@
+{
+  "id": "kijito",
+  "name": "Memory (Kijito)",
+  "description": "Kijito memory for OpenClaw: the agent saves atomic memories, recalls them by meaning after a reset, and corrects the ones that turn out wrong. Hosted by Arcada Labs at kijito.ai.",
+  "version": "0.1.0",
+  "kind": "memory",
+  "categories": [
+    "memory"
+  ],
+  "activation": {
+    "onStartup": false
+  },
+  "cliCommands": [
+    {
+      "name": "kijito",
+      "description": "Set up and check Kijito memory",
+      "hasSubcommands": true
+    }
+  ],
+  "contracts": {
+    "tools": [
+      "kijito_remember",
+      "kijito_recall",
+      "kijito_get",
+      "kijito_correct",
+      "kijito_fade",
+      "kijito_startup"
+    ],
+    "conversationAccess": [
+      "read"
+    ]
+  },
+  "toolMetadata": {
+    "kijito_remember": {
+      "profiles": [
+        "coding",
+        "messaging",
+        "full"
+      ],
+      "sideEffecting": true
+    },
+    "kijito_recall": {
+      "profiles": [
+        "coding",
+        "messaging",
+        "full"
+      ],
+      "replaySafe": true
+    },
+    "kijito_get": {
+      "profiles": [
+        "coding",
+        "messaging",
+        "full"
+      ],
+      "replaySafe": true
+    },
+    "kijito_correct": {
+      "profiles": [
+        "coding",
+        "messaging",
+        "full"
+      ],
+      "sideEffecting": true
+    },
+    "kijito_fade": {
+      "profiles": [
+        "coding",
+        "messaging",
+        "full"
+      ],
+      "sideEffecting": true
+    },
+    "kijito_startup": {
+      "profiles": [
+        "coding",
+        "messaging",
+        "full"
+      ],
+      "replaySafe": true
+    }
+  },
+  "configContracts": {
+    "secretInputs": {
+      "paths": [
+        {
+          "path": "apiKey",
+          "expected": "string"
+        }
+      ]
+    }
+  },
+  "setup": {
+    "providers": [
+      {
+        "id": "kijito",
+        "envVars": [
+          "KIJITO_API_KEY"
+        ]
+      }
+    ]
+  },
+  "providerEndpoints": [
+    {
+      "endpointClass": "api",
+      "hosts": [
+        "api.kijito.ai"
+      ]
+    }
+  ],
+  "recommendedPrompts": [
+    "Check whether Kijito memory is connected for this agent.",
+    "Save the decision we just made to Kijito memory.",
+    "Recall what we decided last time about this project."
+  ],
+  "uiHints": {
+    "apiKey": {
+      "label": "Kijito API key",
+      "sensitive": true,
+      "placeholder": "kjt_...",
+      "help": "Set by `openclaw kijito init`. Use a SecretRef or ${KIJITO_API_KEY} rather than a plaintext key. When unset, the KIJITO_API_KEY environment variable is used."
+    },
+    "persona": {
+      "label": "Persona",
+      "placeholder": "my-agent",
+      "help": "The name memories are filed under in Kijito. Defaults to the agent's name."
+    },
+    "baseUrl": {
+      "label": "Kijito API URL",
+      "advanced": true,
+      "placeholder": "https://api.kijito.ai"
+    },
+    "autoRecall": {
+      "label": "Auto-recall",
+      "help": "Before each turn, recall memories related to the latest message and add them to the context."
+    },
+    "topK": {
+      "label": "Memories per turn",
+      "placeholder": "5",
+      "help": "Most memories added by auto-recall."
+    },
+    "autoCapture": {
+      "label": "Auto-capture",
+      "help": "Off by default. When on, saves short facts the user explicitly asks to remember (\"remember that ...\"). Never sends the conversation."
+    },
+    "startupOnSessionStart": {
+      "label": "Catch-up at session start",
+      "help": "Add a short Kijito catch-up (current-state note, recent memories) to the first turn of each session."
+    },
+    "recallInSharedConversations": {
+      "label": "Recall in shared conversations",
+      "advanced": true,
+      "help": "Off by default: auto-recall is skipped in group chats and in turns from senders other than the owner, so private memories are not added to a shared context."
+    }
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "apiKey": {
+        "description": "Kijito API key (kjt_...). A SecretRef or ${KIJITO_API_KEY}; falls back to the KIJITO_API_KEY environment variable.",
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "source",
+              "provider",
+              "id"
+            ],
+            "properties": {
+              "source": {
+                "type": "string",
+                "enum": [
+                  "env",
+                  "file",
+                  "exec",
+                  "store"
+                ]
+              },
+              "provider": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "persona": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "description": "Kijito persona that memories are filed under. Default: the agent's name."
+      },
+      "baseUrl": {
+        "type": "string",
+        "description": "Kijito API base URL. Default: https://api.kijito.ai"
+      },
+      "autoRecall": {
+        "type": "boolean",
+        "default": true
+      },
+      "topK": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20,
+        "default": 5
+      },
+      "minScore": {
+        "type": "number",
+        "minimum": 0,
+        "description": "Auto-recall drops results scoring below this. Default 0 (keep all)."
+      },
+      "maxInjectChars": {
+        "type": "integer",
+        "minimum": 200,
+        "maximum": 8000,
+        "default": 1500,
+        "description": "Character budget for the memory block added to each turn."
+      },
+      "recallTimeoutMs": {
+        "type": "integer",
+        "minimum": 250,
+        "maximum": 10000,
+        "default": 2500
+      },
+      "autoCapture": {
+        "type": "boolean",
+        "default": false
+      },
+      "startupOnSessionStart": {
+        "type": "boolean",
+        "default": true
+      },
+      "startupMaxChars": {
+        "type": "integer",
+        "minimum": 200,
+        "maximum": 8000,
+        "default": 1200
+      },
+      "recallInSharedConversations": {
+        "type": "boolean",
+        "default": false
+      }
+    }
+  }
+}

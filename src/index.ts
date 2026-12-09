@@ -1,0 +1,150 @@
+// Kijito memory plugin for OpenClaw.
+//
+// Registers: the kijito_* agent tools, auto-recall before each turn (with a
+// bounded catch-up on a session's first turn), opt-in explicit-fact capture,
+// the provider-neutral memory runtime for the memory slot, and the
+// `openclaw kijito init|status` commands.
+
+import { definePluginEntry, buildJsonPluginConfigSchema } from "openclaw/plugin-sdk/plugin-entry";
+import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
+import { KijitoClient, KijitoError } from "./client.js";
+import { CLI_DESCRIPTOR, registerKijitoCommands } from "./cli.js";
+import { PLUGIN_ID, parseConfig, resolvePersona, type KijitoPluginConfig } from "./config.js";
+import { createHooks } from "./hooks.js";
+import { createProviderRuntime } from "./memory-runtime.js";
+import { redact, registerSecret } from "./redact.js";
+import { CONFIG_JSON_SCHEMA } from "./schema.js";
+import { TOOL_NAMES, createTools } from "./tools.js";
+
+export default definePluginEntry({
+  id: PLUGIN_ID,
+  name: "Memory (Kijito)",
+  description: "Kijito memory: atomic memories recalled by meaning, correctable, kept across resets.",
+  configSchema: buildJsonPluginConfigSchema(CONFIG_JSON_SCHEMA as never),
+  register(api: OpenClawPluginApi) {
+    register(api);
+  },
+});
+
+/**
+ * Resolves the API key. A key the host already resolved is used as is; a
+ * SecretRef the host left unresolved (CLI loads do not materialize plugin
+ * secrets) is resolved through the SDK. Never falls back from a ref to env.
+ */
+async function resolveApiKey(api: OpenClawPluginApi, cfg: KijitoPluginConfig): Promise<string | undefined> {
+  if (cfg.apiKey) return cfg.apiKey;
+  if (!cfg.apiKeyRef) return undefined;
+  try {
+    const mod = await import("openclaw/plugin-sdk/secret-input-runtime");
+    const res = await mod.resolveConfiguredSecretInputString({
+      config: api.config,
+      env: process.env,
+      value: cfg.apiKeyRef,
+      path: `plugins.entries.${PLUGIN_ID}.config.apiKey`,
+    });
+    const value = typeof res.value === "string" ? res.value.trim() : "";
+    if (!value) {
+      api.logger.warn(redact(`kijito: the apiKey SecretRef did not resolve${res.unresolvedRefReason ? ` (${res.unresolvedRefReason})` : ""}`));
+      return undefined;
+    }
+    registerSecret(value);
+    cfg.apiKey = value;
+    cfg.apiKeySource = "secret-ref";
+    return value;
+  } catch (err) {
+    api.logger.warn(redact(`kijito: could not resolve the apiKey SecretRef: ${err instanceof Error ? err.message : String(err)}`));
+    return undefined;
+  }
+}
+
+export function register(api: OpenClawPluginApi): void {
+  const cfg = parseConfig(api.pluginConfig);
+  const warn = (line: string) => api.logger.warn(redact(line));
+  const debug = (line: string) => (api.logger.debug ?? (() => {}))(redact(line));
+
+  let keyPromise: Promise<string | undefined> | undefined;
+  const apiKey = () => (keyPromise ??= resolveApiKey(api, cfg));
+  let cachedClient: KijitoClient | undefined;
+  const client = async (): Promise<KijitoClient | undefined> => {
+    const key = await apiKey();
+    if (!key) return undefined;
+    cachedClient ??= new KijitoClient({ baseUrl: cfg.baseUrl, apiKey: key });
+    return cachedClient;
+  };
+  const persona = (agentId?: string) => resolvePersona(cfg, api.config, agentId);
+
+  const mode = api.registrationMode;
+
+  // CLI commands exist in every mode that can run them, including before a key exists.
+  if (mode !== "memory-backend") {
+    api.registerCli(
+      ({ program }) => {
+        registerKijitoCommands(program as never, {
+          pluginConfig: async () => {
+            await apiKey();
+            return cfg;
+          },
+          hostConfig: () => api.config,
+          stateDir: () => api.runtime.state.resolveStateDir(),
+          defaultAgentId: async () => {
+            try {
+              const mod = await import("openclaw/plugin-sdk/agent-scope-runtime");
+              return mod.resolveDefaultAgentId(api.config);
+            } catch {
+              return undefined;
+            }
+          },
+          mutateConfig: async (mutate) => {
+            await api.runtime.config.mutateConfigFile({
+              base: "source",
+              afterWrite: { mode: "auto" },
+              mutate: (draft) => {
+                mutate(draft as never);
+              },
+            });
+          },
+        });
+      },
+      { descriptors: [CLI_DESCRIPTOR] },
+    );
+  }
+  if (mode === "cli-metadata") return;
+
+  // The memory slot: host consumers read Kijito through the provider-neutral runtime.
+  api.registerMemoryCapability({
+    providerRuntime: createProviderRuntime({ cfg, client, persona }),
+    recallToolNames: ["kijito_recall"],
+  });
+  if (mode === "memory-backend") return;
+
+  api.registerTool(
+    (ctx) =>
+      createTools({
+        client: async () => {
+          const c = await client();
+          if (!c) throw new KijitoError("no_key", "No Kijito API key is configured. Run `openclaw kijito init`.");
+          return c;
+        },
+        persona: () => persona(ctx.agentId),
+        log: warn,
+      }),
+    { names: [...TOOL_NAMES], workspaceAccess: false },
+  );
+
+  const hooks = createHooks({ cfg, client, persona, log: warn });
+  const hookTimeoutMs = cfg.recallTimeoutMs + 1500;
+  if (cfg.autoRecall || cfg.startupOnSessionStart) {
+    api.on("before_prompt_build", (event, ctx) => hooks.beforePromptBuild(event, ctx), { timeoutMs: hookTimeoutMs });
+  }
+  if (cfg.startupOnSessionStart) {
+    api.on("session_start", (event, ctx) => hooks.sessionStart(event, ctx));
+  }
+  if (cfg.autoCapture) {
+    api.on("agent_end", (event, ctx) => hooks.agentEnd(event, ctx), { timeoutMs: cfg.recallTimeoutMs * 4 });
+  }
+
+  debug(
+    `kijito: registered (persona ${cfg.persona ?? "from agent name"}, autoRecall ${cfg.autoRecall}, ` +
+      `autoCapture ${cfg.autoCapture}, key ${cfg.apiKeySource})`,
+  );
+}

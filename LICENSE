@@ -1,0 +1,8 @@
+LICENSE PLACEHOLDER — NOT YET CHOSEN
+
+Copyright (c) 2026 Arcada Labs. All rights reserved until a license is chosen.
+
+The license for this package is an open decision for Arcada Labs. Apache-2.0
+would match the other OpenClaw memory plugins (for example Mem0's); replace this
+file with the chosen license text and set "license" in package.json before any
+publication.
