@@ -82,7 +82,7 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
           details: {
             ok: false,
             error: redact(message),
-            ...(err instanceof KijitoError ? { kind: err.kind, status: err.status, code: err.code } : {}),
+            ...(err instanceof KijitoError ? { kind: err.kind, status: err.status } : {}),
           },
         };
       }

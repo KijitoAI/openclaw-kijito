@@ -7,7 +7,52 @@
 import { redact, registerSecret } from "./redact.js";
 
 export const DEFAULT_BASE_URL = "https://api.kijito.ai";
-export const USER_AGENT = "Mozilla/5.0 (compatible; openclaw-kijito/0.1.2)";
+
+/** The one rule for where the key may be sent, said the same way everywhere it is enforced. */
+export const BASE_URL_RULE = "The Kijito URL must use https:// (plain http:// is allowed only for localhost).";
+
+/** https anywhere; plain http only to this machine (a local or self-hosted dev server), so the API
+ *  key and memory text never cross a network unencrypted. Credentials in the URL are refused. */
+export function isAllowedBaseUrl(url: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return false;
+  }
+  if (u.username || u.password) return false;
+  if (u.protocol === "https:") return true;
+  if (u.protocol !== "http:") return false;
+  const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return host === "localhost" || host === "::1" || /^127(\.\d{1,3}){3}$/.test(host);
+}
+
+/** A fixed, locally written message for an HTTP failure. Kijito's own error text, message and code
+ *  never reach the model: they are remote data, and an error path is no place to relay remote text. */
+export function httpErrorMessage(status: number): string {
+  const what =
+    status === 400 || status === 422
+      ? "the request was not accepted"
+      : status === 401
+        ? "the API key was refused"
+        : status === 403
+          ? "this key is not allowed to do that"
+          : status === 404
+            ? "not found"
+            : status === 409
+              ? "it conflicts with the current state"
+              : status === 410
+                ? "it no longer exists"
+                : status === 413
+                  ? "the request is too large"
+                  : status === 429
+                    ? "too many requests; try again later"
+                    : status >= 500
+                      ? "Kijito is unavailable right now; try again shortly"
+                      : "the request failed";
+  return `Kijito answered ${status}: ${what}`;
+}
+export const USER_AGENT = "Mozilla/5.0 (compatible; openclaw-kijito/0.1.4)";
 
 export type KijitoErrorKind = "http" | "timeout" | "network" | "no_key" | "bad_response" | "invalid_input";
 
@@ -60,12 +105,14 @@ export interface RequestOptions {
 
 export class KijitoClient {
   readonly baseUrl: string;
+  private readonly baseUrlAllowed: boolean;
   private readonly apiKey?: string;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
 
   constructor(opts: KijitoClientOptions = {}) {
     this.baseUrl = (opts.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, "");
+    this.baseUrlAllowed = isAllowedBaseUrl(this.baseUrl);
     this.apiKey = opts.apiKey || undefined;
     this.timeoutMs = opts.timeoutMs ?? 10_000;
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
@@ -163,6 +210,8 @@ export class KijitoClient {
     opts: RequestOptions & { auth?: boolean; accept?: string; rawText?: boolean } = {},
   ): Promise<T> {
     const auth = opts.auth !== false;
+    // Fail closed before anything is sent: never fall back to another server, never send in clear.
+    if (!this.baseUrlAllowed) throw new KijitoError("invalid_input", BASE_URL_RULE);
     if (auth && !this.apiKey) {
       throw new KijitoError("no_key", "No Kijito API key is configured. Run `openclaw kijito init`.");
     }
@@ -215,18 +264,11 @@ export class KijitoClient {
     }
 
     if (!response.ok) {
-      const parsed = tryJson(text) as { error?: unknown; code?: unknown; message?: unknown } | undefined;
-      const code = typeof parsed?.code === "string" ? parsed.code : undefined;
-      const message =
-        typeof parsed?.error === "string"
-          ? parsed.error
-          : typeof parsed?.message === "string"
-            ? parsed.message
-            : text.slice(0, 200) || response.statusText;
-      throw new KijitoError("http", `Kijito answered ${response.status}${code ? ` ${code}` : ""}: ${message}`, {
-        status: response.status,
-        code,
-      });
+      // Only the status is used. The body's error/message/code are remote text and are discarded
+      // (a code is kept for program logic only when it is a plain token, and is never shown).
+      const parsed = tryJson(text) as { code?: unknown } | undefined;
+      const code = typeof parsed?.code === "string" && /^[a-z][a-z0-9_]{0,47}$/.test(parsed.code) ? parsed.code : undefined;
+      throw new KijitoError("http", httpErrorMessage(response.status), { status: response.status, code });
     }
     if (opts.rawText) return text as T;
     const parsed = tryJson(text);
@@ -350,15 +392,18 @@ export function parseMcpToolText(raw: string): string {
     }
   }
   for (const msg of candidates) {
-    const m = msg as { result?: { content?: unknown; isError?: boolean }; error?: { message?: string } };
-    if (m?.error) throw new KijitoError("bad_response", `Kijito MCP error: ${m.error.message ?? "unknown"}`);
+    const m = msg as { result?: { content?: unknown; isError?: boolean }; error?: { code?: unknown } };
+    if (m?.error) {
+      const code = Number.isInteger(m.error.code) ? ` ${m.error.code}` : "";
+      throw new KijitoError("bad_response", `Kijito MCP error${code}`);
+    }
     const content = m?.result?.content;
     if (Array.isArray(content)) {
       const text = content
         .filter((c): c is { type: string; text: string } => !!c && (c as { type?: unknown }).type === "text")
         .map((c) => c.text)
         .join("\n");
-      if (m.result?.isError) throw new KijitoError("http", `Kijito startup failed: ${text.slice(0, 300)}`);
+      if (m.result?.isError) throw new KijitoError("http", "Kijito could not run the catch-up");
       return text;
     }
   }

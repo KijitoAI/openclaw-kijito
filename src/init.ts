@@ -7,7 +7,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { KijitoClient, KijitoError, DEFAULT_BASE_URL, type KijitoClientOptions } from "./client.js";
+import { KijitoClient, KijitoError, DEFAULT_BASE_URL, BASE_URL_RULE, isAllowedBaseUrl, type KijitoClientOptions } from "./client.js";
 import { FALLBACK_PERSONA, PLUGIN_ID, agentDisplayName, sanitizePersona, type KijitoPluginConfig } from "./config.js";
 import { redact } from "./redact.js";
 
@@ -56,7 +56,7 @@ export async function runInit(opts: InitOptions, deps: InitDeps): Promise<InitRe
   const makeClient = deps.makeClient ?? ((o: KijitoClientOptions) => new KijitoClient(o));
   const baseUrl = normalizeBaseUrl(opts.baseUrl) ?? deps.pluginConfig.baseUrl ?? DEFAULT_BASE_URL;
   if (opts.baseUrl && !normalizeBaseUrl(opts.baseUrl)) {
-    return fail(deps, opts, "invalid_input", "--base-url must start with http:// or https://");
+    return fail(deps, opts, "invalid_input", `--base-url: ${BASE_URL_RULE}`);
   }
   if (opts.email !== undefined && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(opts.email)) {
     return fail(deps, opts, "invalid_input", "--email does not look like an email address.");
@@ -231,7 +231,7 @@ function signupRefusal(err: unknown): string {
   if (err instanceof KijitoError && err.kind === "http") {
     switch (err.status) {
       case 400:
-        return `Kijito refused the sign-up request: ${err.message}`;
+        return "Kijito refused the sign-up request (400). Check --name and --email.";
       case 404:
         return "Kijito agent sign-up is switched off right now. Try again later, or create a key at https://kijito.ai/account.";
       case 409:
@@ -241,7 +241,7 @@ function signupRefusal(err: unknown): string {
       case 503:
         return "Kijito sign-ups are closed or full for now. Try again later.";
       default:
-        return `Kijito sign-up failed: ${err.message}`;
+        return `Kijito sign-up failed (${err.status ?? "no status"}). Try again later.`;
     }
   }
   return `Could not reach Kijito to sign up: ${errMessage(err)}`;
@@ -261,5 +261,5 @@ function errMessage(err: unknown): string {
 function normalizeBaseUrl(url: string | undefined): string | undefined {
   if (!url) return undefined;
   const t = url.trim();
-  return /^https?:\/\/[^\s/]+/.test(t) ? t.replace(/\/+$/, "") : undefined;
+  return /^https?:\/\/[^\s/]+/.test(t) && isAllowedBaseUrl(t) ? t.replace(/\/+$/, "") : undefined;
 }

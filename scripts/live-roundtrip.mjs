@@ -77,7 +77,14 @@ try {
   // ---- tools, exactly as the agent calls them --------------------------------
   const logs = [];
   const tools = Object.fromEntries(
-    createTools({ client: async () => client, persona: () => PERSONA, log: (l) => logs.push(l) }).map((t) => [t.name, t]),
+    createTools({
+      client: async () => client,
+      persona: () => PERSONA,
+      log: (l) => logs.push(l),
+      // The owner's private chat, as the host resolves it (the 0.1.2 owner-only policy needs this).
+      caller: { agentId: "main", memoryAudience: { kind: "owner-private", agentId: "main" }, senderIsOwner: true },
+      policy: { recallInSharedConversations: false, allowUnknownAudience: false },
+    }).map((t) => [t.name, t]),
   );
 
   const t0 = Date.now();
@@ -121,9 +128,10 @@ try {
   const cfg = parseConfig({ apiKey, baseUrl: BASE, startupOnSessionStart: true }, {});
   const hookLogs = [];
   const hooks = createHooks({ cfg, client: async () => client, persona: () => PERSONA, log: (l) => hookLogs.push(l) });
-  await hooks.sessionStart({ sessionId: "live", sessionKey: "live" }, {});
+  const OWNER = { agentId: "main", memoryAudience: { kind: "owner-private", agentId: "main" } };
+  await hooks.sessionStart({ sessionId: "live", sessionKey: "live" }, { ...OWNER });
   t1 = Date.now();
-  const inj = await hooks.beforePromptBuild({ prompt: "Remind me of the test build's release codename?" }, { sessionKey: "live" });
+  const inj = await hooks.beforePromptBuild({ prompt: "Remind me of the test build's release codename?" }, { ...OWNER, sessionKey: "live" });
   const hookMs = Date.now() - t1;
   const block = inj?.prependContext ?? "";
   check(
@@ -165,7 +173,7 @@ try {
     } catch {}
   }
   if (apiKey && !deleted) say("WARNING: the test account was NOT deleted; its claim secret is in the scratch claim file — decline it by hand.");
-  if (deleted) fs.rmSync(scratch, { recursive: true, force: true });
+  if (deleted || !apiKey) fs.rmSync(scratch, { recursive: true, force: true });
   say(`scratch files ${fs.existsSync(scratch) ? "KEPT (account not deleted)" : "deleted"}`);
 }
 

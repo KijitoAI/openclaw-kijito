@@ -91,7 +91,7 @@ All keys live under `plugins.entries.kijito.config`.
 | --- | --- | --- |
 | `apiKey` | `KIJITO_API_KEY` env var | Kijito API key (`kjt_...`). A SecretRef or `${KIJITO_API_KEY}`; `init` sets a file SecretRef. |
 | `persona` | the agent's name | The name memories are filed under in Kijito. `init` pins it so renaming the agent does not split its memory. |
-| `baseUrl` | `https://api.kijito.ai` | Kijito API URL. |
+| `baseUrl` | `https://api.kijito.ai` | Kijito API URL. Must be `https://`; plain `http://` is accepted only for localhost. |
 | `autoRecall` | `true` | Recall memories related to each new message and add them to the turn. |
 | `topK` | `5` | Most memories added per turn. |
 | `minScore` | `0` | Drop recalled memories scoring below this. |
