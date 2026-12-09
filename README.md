@@ -183,4 +183,4 @@ Tested with OpenClaw 2026.12.6.
 
 ## License
 
-Not chosen yet; see `LICENSE`.
+Apache-2.0. See `LICENSE` and `NOTICE`.
