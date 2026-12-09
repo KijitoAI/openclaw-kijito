@@ -174,34 +174,44 @@ export class KijitoClient {
     if (auth && this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
 
     const timeoutMs = opts.timeoutMs ?? this.timeoutMs;
+    if (opts.signal?.aborted) {
+      throw new KijitoError("network", "Kijito request was cancelled before it started");
+    }
     const controller = new AbortController();
+    // The deadline covers the WHOLE exchange (headers and body), not just the headers, so a
+    // stalled or endless body cannot hold the gateway past timeoutMs.
     const timer = setTimeout(() => controller.abort(new Error("timeout")), timeoutMs);
     const onOuterAbort = () => controller.abort(new Error("aborted"));
     opts.signal?.addEventListener("abort", onOuterAbort, { once: true });
 
     let response: Response;
+    let text: string;
     try {
-      response = await this.fetchImpl(this.baseUrl + path, {
-        method,
-        headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
-        signal: controller.signal,
-      });
-    } catch (err) {
-      if (controller.signal.aborted && !opts.signal?.aborted) {
-        throw new KijitoError("timeout", `Kijito did not answer within ${timeoutMs} ms`);
+      try {
+        response = await this.fetchImpl(this.baseUrl + path, {
+          method,
+          headers,
+          body: body === undefined ? undefined : JSON.stringify(body),
+          signal: controller.signal,
+        });
+      } catch (err) {
+        if (controller.signal.aborted && !opts.signal?.aborted) {
+          throw new KijitoError("timeout", `Kijito did not answer within ${timeoutMs} ms`);
+        }
+        throw new KijitoError("network", `Could not reach Kijito: ${describeError(err)}`);
       }
-      throw new KijitoError("network", `Could not reach Kijito: ${describeError(err)}`);
+      try {
+        text = await readBodyLimited(response, MAX_RESPONSE_BYTES, controller);
+      } catch (err) {
+        if (err instanceof KijitoError) throw err;
+        if (controller.signal.aborted && !opts.signal?.aborted) {
+          throw new KijitoError("timeout", `Kijito did not finish answering within ${timeoutMs} ms`);
+        }
+        throw new KijitoError("network", `Kijito reply could not be read: ${describeError(err)}`);
+      }
     } finally {
       clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onOuterAbort);
-    }
-
-    let text: string;
-    try {
-      text = await response.text();
-    } catch (err) {
-      throw new KijitoError("network", `Kijito reply could not be read: ${describeError(err)}`);
     }
 
     if (!response.ok) {
@@ -228,6 +238,68 @@ export class KijitoClient {
 }
 
 // ---- helpers ---------------------------------------------------------------
+
+/** Largest reply body the plugin will read (success and error bodies alike). Kijito replies are a
+ * few KB; anything near this size is a fault or a hostile upstream, and is refused. */
+export const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Reads a response body as UTF-8 while counting bytes, without trusting Content-Length. Past
+ * `maxBytes` it cancels the stream, aborts the request and throws. Runs under the caller's
+ * AbortController, so the request deadline and caller cancellation apply to the body too.
+ */
+export async function readBodyLimited(response: Response, maxBytes: number, controller: AbortController): Promise<string> {
+  const declared = Number(response.headers?.get?.("content-length") ?? NaN);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    controller.abort(new Error("too_large"));
+    try { await response.body?.cancel(); } catch { /* already closed */ }
+    throw new KijitoError("bad_response", `Kijito reply is too large (${declared} bytes; limit ${maxBytes})`);
+  }
+  const body = response.body;
+  if (!body || typeof body.getReader !== "function") {
+    // Test doubles and some runtimes without streams: fall back, still bounded after the fact.
+    const t = await response.text();
+    if (Buffer.byteLength(t, "utf8") > maxBytes) {
+      throw new KijitoError("bad_response", `Kijito reply is too large (limit ${maxBytes} bytes)`);
+    }
+    return t;
+  }
+  const reader = body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let received = 0;
+  let out = "";
+  // Each read races the request's abort signal, so a deadline or a caller cancellation ends a
+  // stalled body even if the underlying fetch does not tear the stream down itself.
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(controller.signal.reason ?? new Error("aborted"));
+    if (controller.signal.aborted) onAbort();
+    else controller.signal.addEventListener("abort", onAbort, { once: true });
+  });
+  aborted.catch(() => {}); // handled by the race below; avoid an unhandled rejection
+  try {
+    for (;;) {
+      if (controller.signal.aborted) throw controller.signal.reason ?? new Error("aborted");
+      const { done, value } = await Promise.race([reader.read(), aborted]);
+      if (done) break;
+      received += value.byteLength;
+      if (received > maxBytes) {
+        controller.abort(new Error("too_large"));
+        throw new KijitoError("bad_response", `Kijito reply is too large (over ${maxBytes} bytes)`);
+      }
+      out += decoder.decode(value, { stream: true });
+    }
+    out += decoder.decode();
+    return out;
+  } catch (err) {
+    try { await reader.cancel(); } catch { /* already closed */ }
+    throw err;
+  } finally {
+    if (onAbort) controller.signal.removeEventListener("abort", onAbort);
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+}
+
 
 function tryJson(text: string): unknown {
   try {
