@@ -2,7 +2,7 @@
 // model how to behave (a directory review rule for tool text).
 
 import { KijitoClient, KijitoError, firstMemoryId } from "./client.js";
-import { formatRecallForTool } from "./format.js";
+import { formatRecallForTool, isValidId } from "./format.js";
 import { redact } from "./redact.js";
 
 export const TOOL_NAMES = [
@@ -122,7 +122,7 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
         const limit = optionalNumber(p, "limit", 1, 20);
         const items = await (await deps.client())
           .recall({ query, limit: limit ? Math.round(limit) : 5, persona: deps.persona() }, { timeoutMs, signal });
-        return text(formatRecallForTool(items), { count: items.length, ids: items.map((i) => String(i.id)) });
+        return text(formatRecallForTool(items), { count: items.length, ids: items.filter((i) => isValidId(i.id)).map((i) => String(i.id)) });
       }),
     },
     {

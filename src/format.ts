@@ -17,6 +17,30 @@ function oneLine(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
+/** A Kijito memory id is a decimal integer. Anything else from the wire is dropped, never echoed. */
+export function isValidId(id: unknown): boolean {
+  return /^\d{1,19}$/.test(String(id ?? ""));
+}
+
+/**
+ * Metadata from the remote API (warnings, author names, dates) is quoted text, not structure:
+ * strip control characters, neutralize our wrapper tags, keep it to one short line.
+ */
+export function cleanMeta(value: unknown, max = 80): string {
+  const s = String(value ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ");
+  return clip(neutralize(oneLine(s)), max);
+}
+
+function safeOwner(owner: unknown): string | undefined {
+  const s = String(owner ?? "");
+  return /^[A-Za-z0-9 _.@-]{1,64}$/.test(s) ? s : undefined;
+}
+
+function safeDate(created: unknown): string | undefined {
+  const s = String(created ?? "").slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : undefined;
+}
+
 function clip(text: string, max: number): string {
   if (text.length <= max) return text;
   return `${text.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
@@ -24,8 +48,8 @@ function clip(text: string, max: number): string {
 
 export function memoryLine(item: RecallItem, maxContentChars: number): string {
   const warn = item.superseded_warning || item.conflict_warning;
-  const flag = warn ? ` (${oneLine(String(warn)).slice(0, 80)})` : "";
-  return `- [memory ${item.id}] ${clip(neutralize(oneLine(item.content)), maxContentChars)}${flag}`;
+  const flag = warn ? ` (${cleanMeta(warn)})` : "";
+  return `- [memory ${String(item.id)}] ${clip(neutralize(oneLine(String(item.content ?? ""))), maxContentChars)}${flag}`;
 }
 
 /**
@@ -37,6 +61,7 @@ export function buildRecallBlock(
   opts: { topK: number; minScore: number; budget: number; persona: string },
 ): string | undefined {
   const picked = items
+    .filter((i) => isValidId(i.id))
     .filter((i) => typeof i.score !== "number" || i.score >= opts.minScore)
     .slice(0, opts.topK);
   if (picked.length === 0) return undefined;
@@ -77,15 +102,18 @@ export function buildStartupBlock(text: string, budget: number): string | undefi
 
 /** Formats recall results for a tool reply (fuller than the auto-recall block). */
 export function formatRecallForTool(items: RecallItem[]): string {
-  if (items.length === 0) return "No memories matched.";
-  return items
+  const valid = items.filter((i) => isValidId(i.id));
+  if (valid.length === 0) return "No memories matched.";
+  return valid
     .map((i) => {
       const meta: string[] = [];
-      if (typeof i.score === "number") meta.push(`score ${i.score.toFixed(3)}`);
-      if (i.owner) meta.push(`by ${i.owner}`);
-      if (i.created) meta.push(String(i.created).slice(0, 10));
+      if (typeof i.score === "number" && Number.isFinite(i.score)) meta.push(`score ${i.score.toFixed(3)}`);
+      const owner = safeOwner(i.owner);
+      if (owner) meta.push(`by ${owner}`);
+      const date = safeDate(i.created);
+      if (date) meta.push(date);
       const warn = i.superseded_warning || i.conflict_warning;
-      return `[${i.id}] ${oneLine(i.content)}${meta.length ? ` (${meta.join(", ")})` : ""}${warn ? `\n    ${oneLine(String(warn))}` : ""}`;
+      return `[${String(i.id)}] ${neutralize(oneLine(String(i.content ?? "")))}${meta.length ? ` (${meta.join(", ")})` : ""}${warn ? `\n    ${cleanMeta(warn, 200)}` : ""}`;
     })
     .join("\n");
 }

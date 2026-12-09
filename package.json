@@ -1,6 +1,6 @@
 {
   "name": "kijito-openclaw",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "Kijito memory for OpenClaw: durable, correctable memory that survives resets, with one-command self sign-up.",
   "license": "Apache-2.0",

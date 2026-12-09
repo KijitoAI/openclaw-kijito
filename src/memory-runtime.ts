@@ -6,6 +6,7 @@
 
 import { KijitoClient, KijitoError, firstMemoryId } from "./client.js";
 import type { KijitoPluginConfig } from "./config.js";
+import { isValidId, neutralize } from "./format.js";
 
 export const PROVIDER_ID = "kijito";
 
@@ -66,10 +67,11 @@ export function createProviderRuntime(deps: MemoryRuntimeDeps) {
           const minScore = request.minScore ?? 0;
           return {
             hits: items
+              .filter((i) => isValidId(i.id))
               .filter((i) => typeof i.score !== "number" || i.score >= minScore)
               .map((i) => ({
                 reference: { providerId: PROVIDER_ID, id: String(i.id) },
-                excerpt: i.content,
+                excerpt: neutralize(String(i.content ?? "")),
                 ...(typeof i.score === "number" ? { score: i.score } : {}),
                 source: "memory",
                 citations: [{ label: `kijito:${i.id}`, reference: { providerId: PROVIDER_ID, id: String(i.id) } }],
