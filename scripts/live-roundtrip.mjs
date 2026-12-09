@@ -129,7 +129,7 @@ try {
   const hookLogs = [];
   const hooks = createHooks({ cfg, client: async () => client, persona: () => PERSONA, log: (l) => hookLogs.push(l) });
   const OWNER = { agentId: "main", memoryAudience: { kind: "owner-private", agentId: "main" } };
-  await hooks.sessionStart({ sessionId: "live", sessionKey: "live" }, { ...OWNER });
+  // The catch-up runs inside the first beforePromptBuild of a session (there is no separate session_start hook).
   t1 = Date.now();
   const inj = await hooks.beforePromptBuild({ prompt: "Remind me of the test build's release codename?" }, { ...OWNER, sessionKey: "live" });
   const hookMs = Date.now() - t1;
