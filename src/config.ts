@@ -24,6 +24,7 @@ export interface KijitoPluginConfig {
   startupOnSessionStart: boolean;
   startupMaxChars: number;
   recallInSharedConversations: boolean;
+  allowUnknownAudience: boolean;
 }
 
 export const DEFAULTS = {
@@ -36,6 +37,7 @@ export const DEFAULTS = {
   startupOnSessionStart: true,
   startupMaxChars: 1200,
   recallInSharedConversations: false,
+  allowUnknownAudience: false,
 } as const;
 
 export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env): KijitoPluginConfig {
@@ -82,6 +84,7 @@ export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env):
     startupOnSessionStart: bool(c.startupOnSessionStart, DEFAULTS.startupOnSessionStart),
     startupMaxChars: int(c.startupMaxChars, DEFAULTS.startupMaxChars, 200, 8000),
     recallInSharedConversations: bool(c.recallInSharedConversations, DEFAULTS.recallInSharedConversations),
+    allowUnknownAudience: bool(c.allowUnknownAudience, DEFAULTS.allowUnknownAudience),
   };
 }
 

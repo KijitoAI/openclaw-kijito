@@ -2,7 +2,8 @@
 // model how to behave (a directory review rule for tool text).
 
 import { KijitoClient, KijitoError, firstMemoryId } from "./client.js";
-import { formatRecallForTool, isValidId } from "./format.js";
+import { formatRecallForTool, isValidId, untrustedToolText } from "./format.js";
+import { PolicyDenied, decide, recheck, type Access, type PolicyConfig, type TrustedCallerContext } from "./policy.js";
 import { redact } from "./redact.js";
 
 export const TOOL_NAMES = [
@@ -34,7 +35,21 @@ export interface ToolDeps {
   persona: () => string;
   log: (line: string) => void;
   timeoutMs?: number;
+  /** Trusted host context of the call (the registerTool factory's ctx), never tool arguments. */
+  caller: TrustedCallerContext;
+  /** Operator policy switches from plugin config. */
+  policy: PolicyConfig;
 }
+
+/** Reads private memory or changes it. Every tool is one or the other. */
+export const TOOL_ACCESS: Record<ToolName, Access> = {
+  kijito_remember: "write",
+  kijito_recall: "read",
+  kijito_get: "read",
+  kijito_correct: "write",
+  kijito_fade: "write",
+  kijito_startup: "read",
+};
 
 const ID_SCHEMA = {
   type: "string",
@@ -49,9 +64,17 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
     (name: ToolName, run: (p: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolResult>) =>
     async (_id: string, params: unknown, signal?: AbortSignal): Promise<ToolResult> => {
       const p = params && typeof params === "object" ? (params as Record<string, unknown>) : {};
+      const access = TOOL_ACCESS[name];
+      // Enforced on every execution, from the host-stamped caller context only.
+      const decision = decide(access, deps.caller, deps.policy);
+      if (!decision.allowed) return denied(name, decision.reason, decision.message);
       try {
-        return await run(p, signal);
+        const result = await run(p, signal);
+        // The audience can change while the request is in flight; re-check before returning data.
+        recheck(access, deps.caller, deps.policy);
+        return result;
       } catch (err) {
+        if (err instanceof PolicyDenied) return denied(name, err.reason, err.message);
         const message = err instanceof KijitoError ? err.message : `Unexpected error: ${redact(err)}`;
         deps.log(`kijito: ${name} failed: ${redact(message)}`);
         return {
@@ -64,6 +87,14 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
         };
       }
     };
+
+  const denied = (name: ToolName, reason: string, message: string): ToolResult => {
+    deps.log(`kijito: ${name} refused (${reason})`);
+    return {
+      content: [{ type: "text", text: `${name} was not run. ${message}` }],
+      details: { ok: false, denied: true, reason },
+    };
+  };
 
   const text = (t: string, details: Record<string, unknown> = {}): ToolResult => ({
     content: [{ type: "text", text: t }],
@@ -98,7 +129,7 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
         const importance = optionalNumber(p, "importance", 0, 1);
         const result = await (await deps.client())
           .remember({ content, importance, persona: deps.persona() }, { timeoutMs, signal });
-        return text(result, { id: firstMemoryId(result) });
+        return text(untrustedToolText("reply", result), { id: firstMemoryId(result) });
       }),
     },
     {
@@ -122,7 +153,7 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
         const limit = optionalNumber(p, "limit", 1, 20);
         const items = await (await deps.client())
           .recall({ query, limit: limit ? Math.round(limit) : 5, persona: deps.persona() }, { timeoutMs, signal });
-        return text(formatRecallForTool(items), { count: items.length, ids: items.filter((i) => isValidId(i.id)).map((i) => String(i.id)) });
+        return text(untrustedToolText("recall results", formatRecallForTool(items)), { count: items.length, ids: items.filter((i) => isValidId(i.id)).map((i) => String(i.id)) });
       }),
     },
     {
@@ -137,7 +168,7 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
       },
       execute: wrap("kijito_get", async (p, signal) => {
         const id = requireId(p);
-        return text(await (await deps.client()).get(id, deps.persona(), { timeoutMs, signal }), { id });
+        return text(untrustedToolText(`memory ${id}`, await (await deps.client()).get(id, deps.persona(), { timeoutMs, signal })), { id });
       }),
     },
     {
@@ -160,7 +191,7 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
         const id = requireId(p);
         const content = requireString(p, "content");
         const result = await (await deps.client()).correct(id, { content, persona: deps.persona() }, { timeoutMs, signal });
-        return text(result, { corrected: id, id: firstMemoryId(result.replace(`[${id}]`, "")) });
+        return text(untrustedToolText("reply", result), { corrected: id, id: firstMemoryId(result.replace(`[${id}]`, "")) });
       }),
     },
     {
@@ -177,7 +208,7 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
       },
       execute: wrap("kijito_fade", async (p, signal) => {
         const id = requireId(p);
-        return text(await (await deps.client()).fade(id, deps.persona(), { timeoutMs, signal }), { id });
+        return text(untrustedToolText("reply", await (await deps.client()).fade(id, deps.persona(), { timeoutMs, signal })), { id });
       }),
     },
     {
@@ -187,7 +218,7 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
         "Returns this agent's Kijito catch-up: its identity note, current-state note, recent memories and goals.",
       parameters: { type: "object", additionalProperties: false, properties: {} },
       execute: wrap("kijito_startup", async (_p, signal) => {
-        return text(await (await deps.client()).startup(deps.persona(), { timeoutMs: Math.max(timeoutMs, 20_000), signal }));
+        return text(untrustedToolText("catch-up", await (await deps.client()).startup(deps.persona(), { timeoutMs: Math.max(timeoutMs, 20_000), signal })));
       }),
     },
   ];

@@ -7,7 +7,7 @@
 import { redact, registerSecret } from "./redact.js";
 
 export const DEFAULT_BASE_URL = "https://api.kijito.ai";
-export const USER_AGENT = "Mozilla/5.0 (compatible; openclaw-kijito/0.1.0)";
+export const USER_AGENT = "Mozilla/5.0 (compatible; openclaw-kijito/0.1.2)";
 
 export type KijitoErrorKind = "http" | "timeout" | "network" | "no_key" | "bad_response" | "invalid_input";
 

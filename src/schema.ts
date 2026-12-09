@@ -94,6 +94,10 @@ export const CONFIG_JSON_SCHEMA = {
     "recallInSharedConversations": {
       "type": "boolean",
       "default": false
+    },
+    "allowUnknownAudience": {
+      "type": "boolean",
+      "default": false
     }
   }
 } as const;

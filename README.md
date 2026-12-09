@@ -100,7 +100,8 @@ All keys live under `plugins.entries.kijito.config`.
 | `startupOnSessionStart` | `true` | Add a short catch-up to the first turn of each session. |
 | `startupMaxChars` | `1200` | Character budget for that catch-up. |
 | `autoCapture` | `false` | See below. |
-| `recallInSharedConversations` | `false` | See Privacy. |
+| `recallInSharedConversations` | `false` | Allow reading memory in shared conversations. See Privacy. |
+| `allowUnknownAudience` | `false` | Allow memory when OpenClaw cannot tell who can see the conversation. See Privacy. |
 
 ### Tools
 
@@ -136,9 +137,15 @@ the conversation.
 
 Nothing else: no transcripts, no files, no tool results, no system prompt.
 
-**Shared conversations.** In group chats and in turns from someone other than the agent's owner, auto-recall is
-skipped by default, so the owner's private memories are not added to a context other people can see. Set
-`recallInSharedConversations: true` to allow it. The agent can still call the tools itself.
+**Who can use the memory.** Kijito memory belongs to the agent's owner. On every call (auto-recall, the catch-up,
+auto-capture, all six tools and OpenClaw's memory runtime) the plugin checks who is asking using the identity
+OpenClaw itself attaches to the turn, never anything the model writes. In a private conversation with the owner,
+everything works. In group chats and in messages from anyone else, memory is not read unless you set
+`recallInSharedConversations: true`, and it is never changed (saving, correcting and fading need the owner). When
+OpenClaw cannot tell who can see a conversation, memory is not read, and only a sender OpenClaw marks as the owner can
+change it, unless you set `allowUnknownAudience: true`. A refused
+tool call returns a plain sentence the agent can pass on. Everything Kijito returns reaches the model labelled as
+notes saved earlier: untrusted data that cannot override instructions or authorize any action.
 
 **On Kijito's side:** hosted Kijito is encrypted at rest, not operator-blind. Memory content is encrypted in storage,
 but the hosted service decrypts it to search and serve it. Kijito's security page: https://kijito.ai/docs/security.

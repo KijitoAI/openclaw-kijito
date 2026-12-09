@@ -2,7 +2,7 @@
   "id": "kijito",
   "name": "Memory (Kijito)",
   "description": "Kijito memory for OpenClaw: the agent saves atomic memories, recalls them by meaning after a reset, and corrects the ones that turn out wrong. Hosted by Arcada Labs at kijito.ai.",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "kind": "memory",
   "categories": [
     "memory"
@@ -150,7 +150,12 @@
     "recallInSharedConversations": {
       "label": "Recall in shared conversations",
       "advanced": true,
-      "help": "Off by default: auto-recall is skipped in group chats and in turns from senders other than the owner, so private memories are not added to a shared context."
+      "help": "Off by default. When on, memory can be read in group chats and in turns from senders other than the owner. Changes to memory always require the owner."
+    },
+    "allowUnknownAudience": {
+      "label": "Allow when the audience is unknown",
+      "advanced": true,
+      "help": "Off by default: when OpenClaw cannot tell whether a conversation is private to the owner, Kijito memory is not read or changed."
     }
   },
   "configSchema": {
@@ -244,6 +249,10 @@
         "default": 1200
       },
       "recallInSharedConversations": {
+        "type": "boolean",
+        "default": false
+      },
+      "allowUnknownAudience": {
         "type": "boolean",
         "default": false
       }

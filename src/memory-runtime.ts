@@ -6,7 +6,8 @@
 
 import { KijitoClient, KijitoError, firstMemoryId } from "./client.js";
 import type { KijitoPluginConfig } from "./config.js";
-import { isValidId, neutralize } from "./format.js";
+import { isValidId, neutralize, untrustedToolText } from "./format.js";
+import { PolicyDenied, decideForAuthority, type Access } from "./policy.js";
 
 export const PROVIDER_ID = "kijito";
 
@@ -37,15 +38,11 @@ export function createProviderRuntime(deps: MemoryRuntimeDeps) {
       const persona = deps.persona(params.agentId);
       const { context } = params;
       const canStore = params.purpose !== "status";
-      const sharedDenied =
-        context.authority.kind === "session" &&
-        context.authority.audience?.kind === "conversation" &&
-        !deps.cfg.recallInSharedConversations;
-      const guard = () => {
+      // One policy for every path (see policy.ts), decided from the host's caller authority.
+      const guard = (access: Access) => {
         context.assertCurrent();
-        if (sharedDenied) {
-          throw new Error("Kijito memory is private to the agent's owner and is not read in shared conversations.");
-        }
+        const d = decideForAuthority(access, context.authority, params.agentId, () => context.assertCurrent(), deps.cfg);
+        if (!d.allowed) throw new PolicyDenied(d.reason, d.message);
       };
       const timeoutMs = Math.max(deps.cfg.recallTimeoutMs, 5000);
 
@@ -58,12 +55,12 @@ export function createProviderRuntime(deps: MemoryRuntimeDeps) {
           store: canStore,
         },
         async search(request: { query: string; maxResults?: number; minScore?: number }) {
-          guard();
+          guard("read");
           const items = await client.recall(
             { query: request.query, persona, limit: Math.min(Math.max(request.maxResults ?? 5, 1), 20) },
             { timeoutMs, signal: context.signal },
           );
-          context.assertCurrent();
+          guard("read");
           const minScore = request.minScore ?? 0;
           return {
             hits: items
@@ -80,14 +77,18 @@ export function createProviderRuntime(deps: MemoryRuntimeDeps) {
           };
         },
         async get(request: { reference: { providerId: string; id: string } }) {
-          guard();
+          guard("read");
           if (request.reference.providerId !== PROVIDER_ID || !/^\d{1,19}$/.test(request.reference.id)) {
             return { status: "not_found" as const };
           }
           try {
             const text = await client.get(request.reference.id, persona, { timeoutMs, signal: context.signal });
-            context.assertCurrent();
-            return { status: "ok" as const, reference: { providerId: PROVIDER_ID, id: request.reference.id }, text };
+            guard("read");
+            return {
+              status: "ok" as const,
+              reference: { providerId: PROVIDER_ID, id: request.reference.id },
+              text: untrustedToolText(`memory ${request.reference.id}`, text),
+            };
           } catch (err) {
             if (err instanceof KijitoError && err.status === 404) return { status: "not_found" as const };
             throw err;
@@ -112,7 +113,7 @@ export function createProviderRuntime(deps: MemoryRuntimeDeps) {
         ...(canStore
           ? {
               async store(request: { text: string; title?: string; tags?: readonly string[] }) {
-                guard();
+                guard("write");
                 const content = request.title ? `${request.title}: ${request.text}` : request.text;
                 const result = await client.remember(
                   { content, persona, tags: request.tags ? [...request.tags] : undefined },

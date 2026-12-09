@@ -149,7 +149,7 @@ try {
   } catch {}
   check("runtime: loaded, memory slot selected", plugin.status === "loaded" && plugin.memorySlotSelected === true && plugin.kind === "memory");
   check("runtime: six tools registered", JSON.stringify([...(plugin.toolNames ?? [])].sort()) === JSON.stringify(["kijito_correct", "kijito_fade", "kijito_get", "kijito_recall", "kijito_remember", "kijito_startup"]));
-  check("runtime: hooks registered (before_prompt_build, session_start)", (plugin.hookCount ?? 0) >= 2, `hookCount=${plugin.hookCount}`);
+  check("runtime: hooks registered (before_prompt_build)", (plugin.hookCount ?? 0) >= 1, `hookCount=${plugin.hookCount}`);
   check("runtime: conversation access accepted at install", plugin.trust?.conversationAccessAccepted === true);
   check("runtime: kijito CLI command registered", (plugin.cliCommands ?? []).includes("kijito"));
 

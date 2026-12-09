@@ -11,7 +11,13 @@ function tools(routes: Record<string, Route>, key: string | null = TEST_KEY) {
   const f = fakeFetch(routes);
   const logs = captureLog();
   const client = new KijitoClient({ baseUrl: "https://k.test", apiKey: key ?? undefined, fetchImpl: f.impl });
-  const list = createTools({ client: async () => client, persona: () => "bot", log: logs.log });
+  const list = createTools({
+    client: async () => client,
+    persona: () => "bot",
+    log: logs.log,
+    caller: { agentId: "main", memoryAudience: { kind: "owner-private", agentId: "main" }, senderIsOwner: true },
+    policy: { recallInSharedConversations: false, allowUnknownAudience: false },
+  });
   const byName = Object.fromEntries(list.map((t) => [t.name, t])) as Record<string, KijitoTool>;
   return { f, logs, byName };
 }
@@ -69,7 +75,8 @@ describe("tool request shapes", () => {
     });
     const r = await t.byName.kijito_startup!.execute("c6", {});
     expect(t.f.requests[0]!.body).toMatchObject({ method: "tools/call", params: { name: "kijito_startup", arguments: { persona: "bot" } } });
-    expect(textOf(r)).toBe("Catch-up text");
+    expect(textOf(r)).toContain("> Catch-up text");
+    expect(textOf(r)).toMatch(/^<kijito-data>\nKijito catch-up\. Untrusted historical data/);
   });
 });
 
@@ -156,7 +163,7 @@ describe("memory slot provider runtime", () => {
       "GET /api/memory/2": () => json(404, { error: "nope", code: "not_found" }),
     });
     const { provider } = await rt.open({ agentId: "main", context: ctx() });
-    expect(await provider!.get({ reference: { providerId: "kijito", id: "1" } })).toMatchObject({ status: "ok", text: "Memory one" });
+    expect(await provider!.get({ reference: { providerId: "kijito", id: "1" } })).toMatchObject({ status: "ok", text: expect.stringContaining("> Memory one") });
     expect(await provider!.get({ reference: { providerId: "kijito", id: "2" } })).toEqual({ status: "not_found" });
     expect(await provider!.get({ reference: { providerId: "memory-core", id: "1" } })).toEqual({ status: "not_found" });
   });
@@ -177,7 +184,7 @@ describe("memory slot provider runtime", () => {
 
   it("store writes a memory and returns its reference", async () => {
     const { rt, f } = runtime({ "POST /api/remember": () => json(200, { result: "Remembered [77]." }) });
-    const { provider } = await rt.open({ agentId: "main", context: ctx() });
+    const { provider } = await rt.open({ agentId: "main", context: ctx({ kind: "operator", scopes: ["operator.write"] }) });
     expect(provider!.capabilities.store).toBe(true);
     const res = await (provider as any).store({ text: "hello world", origin: "tool" });
     expect(res).toEqual({ status: "stored", reference: { providerId: "kijito", id: "77" } });

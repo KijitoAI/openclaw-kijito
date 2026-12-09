@@ -127,6 +127,14 @@ export function register(api: OpenClawPluginApi): void {
         },
         persona: () => persona(ctx.agentId),
         log: warn,
+        // Trusted host context for this call; checked again on every execution.
+        caller: {
+          agentId: ctx.agentId,
+          memoryAudience: ctx.memoryAudience,
+          senderIsOwner: ctx.senderIsOwner,
+          assertMemoryAudienceCurrent: ctx.assertMemoryAudienceCurrent,
+        },
+        policy: cfg,
       }),
     { names: [...TOOL_NAMES], workspaceAccess: false },
   );
@@ -135,9 +143,6 @@ export function register(api: OpenClawPluginApi): void {
   const hookTimeoutMs = cfg.recallTimeoutMs + 1500;
   if (cfg.autoRecall || cfg.startupOnSessionStart) {
     api.on("before_prompt_build", (event, ctx) => hooks.beforePromptBuild(event, ctx), { timeoutMs: hookTimeoutMs });
-  }
-  if (cfg.startupOnSessionStart) {
-    api.on("session_start", (event, ctx) => hooks.sessionStart(event, ctx));
   }
   if (cfg.autoCapture) {
     api.on("agent_end", (event, ctx) => hooks.agentEnd(event, ctx), { timeoutMs: cfg.recallTimeoutMs * 4 });
