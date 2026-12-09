@@ -25,12 +25,11 @@ Made by Arcada Labs.
 ## Install
 
 ```bash
-openclaw plugins install @kijito/openclaw-memory
+openclaw plugins install kijito-openclaw
 openclaw kijito init
 ```
 
-> The package is not published yet. Until it is, install from a local build:
-> `npm run build && npm pack && openclaw plugins install npm-pack:./kijito-openclaw-memory-0.1.0.tgz`
+On OpenClaw releases up to 2026.10.4, prefix the package with `clawhub:` (`openclaw plugins install clawhub:kijito-openclaw`).
 
 Installing selects Kijito as the memory plugin (`plugins.slots.memory: "kijito"`), replacing the default
 `memory-core`. OpenClaw asks you to approve the plugin's conversation access; auto-recall needs it to read the

@@ -1,13 +1,18 @@
 {
-  "name": "@kijito/openclaw-memory",
+  "name": "kijito-openclaw",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
   "description": "Kijito memory for OpenClaw: durable, correctable memory that survives resets, with one-command self sign-up.",
-  "license": "UNLICENSED",
+  "license": "Apache-2.0",
   "author": "Arcada Labs",
   "homepage": "https://kijito.ai",
-  "keywords": ["openclaw", "plugin", "memory", "kijito", "long-term-memory"],
+  "keywords": [
+    "openclaw",
+    "plugin",
+    "memory",
+    "kijito",
+    "long-term-memory"
+  ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -16,7 +21,13 @@
       "import": "./dist/index.js"
     }
   },
-  "files": ["dist", "openclaw.plugin.json", "README.md", "LICENSE"],
+  "files": [
+    "dist",
+    "openclaw.plugin.json",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
@@ -34,7 +45,9 @@
     "vitest": "5.1.2"
   },
   "openclaw": {
-    "extensions": ["./dist/index.js"],
+    "extensions": [
+      "./dist/index.js"
+    ],
     "compat": {
       "pluginApi": ">=2026.12.6",
       "minGatewayVersion": ">=2026.12.6"
@@ -44,7 +57,14 @@
       "pluginSdkVersion": "2026.12.6"
     },
     "install": {
-      "npmSpec": "@kijito/openclaw-memory"
+      "npmSpec": "kijito-openclaw"
     }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KijitoAI/openclaw-kijito.git"
+  },
+  "bugs": {
+    "url": "https://github.com/KijitoAI/openclaw-kijito/issues"
   }
 }
