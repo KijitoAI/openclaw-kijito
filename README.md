@@ -179,7 +179,7 @@ The integration test expects OpenClaw at `.openclaw-test/oc/node_modules/opencla
 `OPENCLAW_HOME`, `OPENCLAW_STATE_DIR` and `OPENCLAW_CONFIG_PATH` to a scratch folder, so it never touches your own
 `~/.openclaw`.
 
-Tested with OpenClaw 2026.12.6.
+Tested with OpenClaw 2026.11.10 through 2026.12.6 (the integration suite runs on each).
 
 ## License
 

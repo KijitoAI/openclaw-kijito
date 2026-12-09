@@ -150,7 +150,17 @@ try {
   check("runtime: loaded, memory slot selected", plugin.status === "loaded" && plugin.memorySlotSelected === true && plugin.kind === "memory");
   check("runtime: six tools registered", JSON.stringify([...(plugin.toolNames ?? [])].sort()) === JSON.stringify(["kijito_correct", "kijito_fade", "kijito_get", "kijito_recall", "kijito_remember", "kijito_startup"]));
   check("runtime: hooks registered (before_prompt_build)", (plugin.hookCount ?? 0) >= 1, `hookCount=${plugin.hookCount}`);
-  check("runtime: conversation access accepted at install", plugin.trust?.conversationAccessAccepted === true);
+  // OpenClaw records an install-time acceptance from 2026.12.1; older hosts have no such field (the
+  // hooks still get conversation access, which the auto-recall checks below prove end to end).
+  const verOut = await oc(["--version"]);
+  const hostVer = (String(verOut.stdout).match(/(\d{4})\.(\d+)\.(\d+)/) ?? []).slice(1).map(Number);
+  const hostPredatesAcceptance = hostVer.length === 3 && (hostVer[0] < 2026 || (hostVer[0] === 2026 && hostVer[1] < 12));
+  check(
+    "runtime: conversation access accepted at install",
+    plugin.trust?.conversationAccessAccepted === true ||
+      (hostPredatesAcceptance && plugin.trust?.conversationAccessAccepted === undefined),
+    `host ${hostVer.join(".") || "unknown"}`,
+  );
   check("runtime: kijito CLI command registered", (plugin.cliCommands ?? []).includes("kijito"));
 
   // ---- 6. a real agent turn: auto-recall + a direct tool call ----------------
