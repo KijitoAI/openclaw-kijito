@@ -1,8 +1,8 @@
 {
   "name": "kijito-openclaw",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "type": "module",
-  "description": "Kijito memory for OpenClaw: durable, correctable memory that survives resets, with one-command self sign-up.",
+  "description": "Persistent agent memory for OpenClaw: recalls by meaning, corrects stale facts, and your agent signs itself up in one command.",
   "license": "Apache-2.0",
   "author": "Arcada Labs",
   "homepage": "https://kijito.ai",
@@ -11,7 +11,9 @@
     "plugin",
     "memory",
     "kijito",
-    "long-term-memory"
+    "long-term-memory",
+    "agent-memory",
+    "persistent-memory"
   ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
