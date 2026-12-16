@@ -334,7 +334,8 @@ try {
     const calls = kijito.calls.slice(from);
     const writes = calls.filter((x) => x.method === "PATCH" || x.path === "/api/remember" || x.path === "/api/persona/pointer");
     const ran = res.status === 0 && out.toolSummary?.calls === 1 && out.toolSummary?.tools?.[0] === "kijito_update";
-    return { res, out, toolMsg, calls, writes, ran };
+    const startups = calls.filter((x) => x.path === "/mcp").length;
+    return { res, out, toolMsg, calls, writes, ran, startups };
   }
 
   // No current-state note yet: a new note, tagged as Kijito's setup text tags it, then designated.
@@ -343,10 +344,10 @@ try {
   const noteId = kijito.pointers.get("it-agent");
   check("kijito_update turn (no note yet): one successful tool call", u1.ran && u1.out.toolSummary?.failures === 0, JSON.stringify(u1.out.toolSummary) + u1.res.stderr.slice(0, 300));
   check(
-    "kijito_update read the catch-up, saved a new note tagged kijito-setup, and designated that new note",
-    // The turn's own catch-up, then the tool's look-up of the current-state note, both before the save.
-    u1.calls.filter((c) => c.path === "/mcp").length === 2 &&
-      u1.calls.findLastIndex((c) => c.path === "/mcp") < u1.calls.findIndex((c) => c.path === "/api/remember") &&
+    "kijito_update read the note from the turn's own catch-up (one kijito_startup), saved a new note tagged kijito-setup, and designated it",
+    // The session's one kijito_startup is its catch-up; kijito_update reads the note from it (no second call).
+    u1.startups === 1 &&
+      u1.calls.findIndex((c) => c.path === "/mcp") < u1.calls.findIndex((c) => c.path === "/api/remember") &&
       u1.writes.length === 2 &&
       u1.writes[0].path === "/api/remember" &&
       JSON.stringify(u1.writes[0].body.tags) === JSON.stringify(["kijito-setup"]) &&
@@ -364,8 +365,9 @@ try {
   const before101 = kijito.memories.get(101)?.content;
   const u2 = await updateTurn({ id: "101", content: "CURRENT STATE: shipping the plugin. Next: run the live check." });
   check(
-    "kijito_update with memory 101's id (not the current-state note) is refused: no write, 101 unchanged, the note still designated",
+    "kijito_update with memory 101's id (not the current-state note) is refused: no write, 101 unchanged, the note still designated, one kijito_startup",
     u2.ran &&
+      u2.startups === 1 &&
       u2.writes.length === 0 &&
       kijito.memories.get(101)?.content === before101 &&
       kijito.pointers.get("it-agent") === noteId &&
@@ -377,8 +379,9 @@ try {
   const NOTE2 = "CURRENT STATE: edited in place. Next: decline the test account.";
   const u3 = await updateTurn({ content: NOTE2 });
   check(
-    "kijito_update without an id edits the current-state note in place (PATCH content + persona) and designates nothing",
+    "kijito_update without an id edits the current-state note in place (PATCH content + persona), designates nothing, one kijito_startup",
     u3.ran &&
+      u3.startups === 1 &&
       u3.out.toolSummary?.failures === 0 &&
       u3.writes.length === 1 &&
       u3.writes[0].method === "PATCH" &&

@@ -138,10 +138,18 @@ All keys live under `plugins.entries.kijito.config`.
 | `kijito_correct` | Retires a wrong memory as believed-false and saves the corrected text linked to it. |
 | `kijito_fade` | Takes a memory out of recall without marking it false; recoverable. |
 | `kijito_startup` | Returns the agent's catch-up: identity, current-state note, recent memories, goals. |
-| `kijito_update` | Edits the agent's current-state note, the one the catch-up shows first: replaces its text in place, or saves the first one when there is none (tagged `kijito-setup`, as Kijito's own setup text tags it). It looks the note up in Kijito on every call and refuses any other memory's id; `kijito_correct` changes other memories. |
+| `kijito_update` | Edits the agent's current-state note, the one the catch-up shows first: replaces its text in place, or saves the first one when there is none (tagged `kijito-setup`, as Kijito's own setup text tags it). It knows the note from the session's catch-up and refuses any other memory's id; `kijito_correct` changes other memories. |
 
 In a private conversation with the owner, the system prompt carries one line asking the agent to keep its
 current-state note current with `kijito_update`.
+
+The plugin calls Kijito's catch-up (`kijito_startup`) at most once per session: the first turn's catch-up, or, if
+`kijito_update` runs before it, that tool's look-up of the note, which then stands in for the catch-up. Kijito counts
+a catch-up that finds an earlier memory of the person's own as a new session, so the plugin never asks twice.
+`kijito_update` then knows the note from that one reply and from the note it saves itself. Known limits: a
+current-state note that another client designates during a session is not seen until the next session; and if the
+model calls the `kijito_startup` tool itself mid-session, Kijito can count that as a second session (to be fixed in
+Kijito).
 
 Kijito also serves OpenClaw's provider-neutral memory runtime, so host features that read the memory slot (the
 Gateway's `memory.search` / `memory.get` / `memory.status`, doctor, Memory Wiki) read Kijito.
@@ -163,8 +171,8 @@ the conversation.
   persona name, to search memory. Skipped for heartbeat turns.
 - **First turn of a session:** the persona name, to fetch the catch-up.
 - **When the agent calls a tool:** exactly what the tool call carries (the memory text to save, correct or update, a
-  search query, a memory id). `kijito_update` also fetches the catch-up first, with the persona name, to find which
-  memory is the current-state note.
+  search query, a memory id). `kijito_update` finds the current-state note in the session's catch-up; if the session has
+  not had one yet, it fetches the catch-up (with the persona name) as that session's one catch-up.
 - **Auto-capture, only if you turn it on:** the short explicit facts described above.
 
 Nothing else: no transcripts, no files, no tool results, no system prompt.

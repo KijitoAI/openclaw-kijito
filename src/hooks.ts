@@ -11,6 +11,7 @@ import type { KijitoPluginConfig } from "./config.js";
 import { buildRecallBlock, buildStartupBlock } from "./format.js";
 import { decide } from "./policy.js";
 import { redact } from "./redact.js";
+import { SessionStartups } from "./session-startup.js";
 
 /** The system-prompt line that asks the agent to keep its current-state note current (owner turns only). */
 export const STATE_NOTE_LINE =
@@ -39,6 +40,8 @@ export interface HookDeps {
    * whose channel can deliver (a direct chat) also receives it; without, it stays in the transcript.
    */
   notifyNoKey?: (ctx: AgentContextLike, opts: { deliver: boolean }) => Promise<NoticeOutcome>;
+  /** Each session's one kijito_startup, shared with the tools (kijito_update reads the note from it). */
+  sessions?: SessionStartups;
 }
 
 export interface PromptBuildResult {
@@ -71,7 +74,8 @@ const NOTICE_TIMEOUT_MS = 2000;
 
 export function createHooks(deps: HookDeps) {
   const { cfg } = deps;
-  /** Sessions (by sessionMark) whose first turn already happened. */
+  const sessions = deps.sessions ?? new SessionStartups();
+  /** Sessions (by persona and sessionMark) whose first authorized turn already happened. */
   const startedSessions = new Set<string>();
   /** Sessions already told that memory is off. */
   const noticedSessions = new Set<string>();
@@ -87,13 +91,13 @@ export function createHooks(deps: HookDeps) {
 
   /** Startup outcome: the text, or the reason it is missing. Never rejects. */
   type StartupOutcome = { text?: string; error?: string };
-  // Fetched on a session's first authorized turn, in parallel with recall (never before
-  // the turn's audience is known, so no private memory is read for an unauthorized caller).
-  const fetchStartup = (persona: string): Promise<StartupOutcome> =>
-    deps
-      .client()
-      .then(async (client) => (client ? { text: await client.startup(persona, { timeoutMs: STARTUP_FETCH_TIMEOUT_MS }) } : {}))
-      .catch((err) => ({ error: redact(err instanceof Error ? err.message : err) }));
+  // Fetched on a session's first authorized turn, in parallel with recall (never before the turn's
+  // audience is known, so no private memory is read for an unauthorized caller). It is the session's
+  // one kijito_startup: kijito_update reads the current-state note from it instead of calling again.
+  const fetchStartup = (client: KijitoClient, persona: string, key: string): Promise<StartupOutcome> =>
+    sessions
+      .ensure(key, () => client.startup(persona, { timeoutMs: STARTUP_FETCH_TIMEOUT_MS }))
+      .then((out) => (out.ok ? { text: out.text } : { error: redact(out.error instanceof Error ? out.error.message : out.error) }));
 
   /**
    * No key: tell the person once per session, on a turn they started. The notice holds no memory and
@@ -179,9 +183,12 @@ export function createHooks(deps: HookDeps) {
     const deadline = cfg.recallTimeoutMs;
 
     let startupP: Promise<StartupOutcome> | undefined;
-    if (cfg.startupOnSessionStart && session && !startedSessions.has(session)) {
-      remember(startedSessions, session);
-      startupP = fetchStartup(persona);
+    const key = session ? SessionStartups.key(persona, session) : undefined;
+    if (cfg.startupOnSessionStart && key && !startedSessions.has(key)) {
+      remember(startedSessions, key);
+      // kijito_update may already have run this session's startup (before its first authorized turn):
+      // then there is no second call, and no catch-up block.
+      if (!sessions.started(key)) startupP = fetchStartup(client, persona, key);
     }
 
     const query = cfg.autoRecall ? pickQuery(event) : undefined;

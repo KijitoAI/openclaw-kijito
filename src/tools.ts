@@ -6,6 +6,7 @@ import { formatRecallForTool, isValidId, readCurrentState, untrustedToolText } f
 import { PolicyDenied, decide, recheck, type Access, type DenyReason, type PolicyConfig, type TrustedCallerContext } from "./policy.js";
 import { SETUP_RECORD_TAG } from "./config.js";
 import { redact } from "./redact.js";
+import { SessionStartups } from "./session-startup.js";
 
 export const TOOL_NAMES = [
   "kijito_remember",
@@ -41,6 +42,10 @@ export interface ToolDeps {
   caller: TrustedCallerContext;
   /** Operator policy switches from plugin config. */
   policy: PolicyConfig;
+  /** Each session's one kijito_startup, shared with the hooks' catch-up. */
+  sessions?: SessionStartups;
+  /** The host's id for this call's session (session id, else key), as the catch-up keys it. */
+  session?: string;
 }
 
 /** Reads private memory or changes it. Every tool is one or the other. */
@@ -78,6 +83,7 @@ class DeniedAfterWrite extends PolicyDenied {
 
 export function createTools(deps: ToolDeps): KijitoTool[] {
   const timeoutMs = deps.timeoutMs ?? 15_000;
+  const sessions = deps.sessions ?? new SessionStartups();
   /** Results of calls that already changed memory, and what they changed. */
   const written = new WeakMap<ToolResult, WrittenNote>();
 
@@ -298,100 +304,115 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
         const content = requireString(p, "content");
         const asked = p.id === undefined || p.id === null || p.id === "" ? undefined : requireId(p);
         if (asked && !Number.isSafeInteger(Number(asked))) throw new ParamError("'id' is too large to be a memory id.");
-        const client = await deps.client();
         const persona = deps.persona();
-        const opts = { timeoutMs, signal };
-
-        // Which memory is the current-state note comes from Kijito, read now, never from the model's argument.
-        let startupText: string;
-        try {
-          startupText = await client.startup(persona, { timeoutMs: Math.max(timeoutMs, 20_000), signal });
-        } catch (err) {
-          if (!(err instanceof KijitoError)) throw err;
-          return refusedUpdate(
-            "pointer_unreadable",
-            `your current-state note could not be looked up in Kijito (${redact(err.message)}), so nothing was changed.`,
-            { kind: err.kind, ...(err.status ? { status: err.status } : {}) },
-          );
-        }
-        const current = readCurrentState(startupText);
-        if (current.state === "unknown") {
-          return refusedUpdate(
-            "pointer_unreadable",
-            "Kijito's catch-up did not say which memory is your current-state note, so nothing was changed; try again shortly.",
-          );
-        }
-        if (asked !== undefined && (current.state !== "set" || !sameId(asked, current.id))) {
-          return current.state === "set"
-            ? refusedUpdate(
-                "not_current_state_note",
-                `this tool edits only your current-state note [${current.id}]; to fix another memory use kijito_correct.`,
-                { currentStateNote: current.id },
-              )
-            : refusedUpdate(
-                "not_current_state_note",
-                "this tool edits only your current-state note, and none is set yet (leave out the id to start one); " +
-                  "to fix another memory use kijito_correct.",
-              );
-        }
-        // The read was awaited: the audience must still allow a write before the first one.
-        recheck("write", deps.caller, deps.policy);
-
-        if (current.state === "set") {
-          // Edit in place. The designation already names this note, and a PATCH keeps it.
-          const reply = await client.update(current.id, { content, persona }, opts);
-          const result = text(
-            `${untrustedToolText("reply", reply)}\nCurrent-state note: [${current.id}]. Its text was replaced in place; ` +
-              "the catch-up shows it first in each new session.",
-            { id: current.id, created: false, designated: true },
-          );
-          written.set(result, { id: current.id, designated: true });
-          return result;
-        }
-
-        // No current-state note yet: save one (tagged as Kijito's setup text tags it) and designate it.
-        const reply = await client.remember({ content, persona, tags: [SETUP_RECORD_TAG] }, opts);
-        const saved = untrustedToolText("reply", reply);
-        const noteId = /^\s*Deduplicated\b/.test(reply) ? undefined : firstMemoryId(reply);
-        if (!noteId) {
-          // Never designate a memory this call did not create.
-          deps.log("kijito: kijito_update saved a note but the reply named no new memory id");
-          const result: ToolResult = {
-            content: [{ type: "text", text: `${saved}\nkijito_update's reply named no new memory id, so no note was made the current-state note.` }],
-            details: { ok: false, updated: true, designated: false },
-          };
-          written.set(result, { designated: false });
-          return result;
-        }
-        try {
-          // The note was just written; the audience must still allow a write before the second one.
-          recheck("write", deps.caller, deps.policy);
-        } catch (err) {
-          if (err instanceof PolicyDenied) throw new DeniedAfterWrite(err.reason, err.message, { id: noteId, designated: false });
-          throw err;
-        }
-        try {
-          await client.setPointer(noteId, persona, opts);
-        } catch (err) {
-          const why = err instanceof KijitoError ? err.message : `Unexpected error: ${redact(err)}`;
-          deps.log(`kijito: kijito_update saved [${noteId}] but did not set it as the current-state note: ${redact(why)}`);
-          const result: ToolResult = {
-            content: [{ type: "text", text: `${saved}\nkijito_update saved note [${noteId}], but it was not made the current-state note. ${redact(why)}` }],
-            details: { ok: false, id: noteId, updated: true, designated: false, ...(err instanceof KijitoError ? { kind: err.kind, status: err.status } : {}) },
-          };
-          written.set(result, { id: noteId, designated: false });
-          return result;
-        }
-        const result = text(`${saved}\nCurrent-state note: [${noteId}] (a new note). The catch-up shows it first in each new session.`, {
-          id: noteId,
-          created: true,
-          designated: true,
-        });
-        written.set(result, { id: noteId, designated: true });
-        return result;
+        // One update at a time per session, so two calls cannot each save a first note.
+        return sessions.exclusive(SessionStartups.key(persona, deps.session), () => updateNote(content, asked, persona, signal));
       }),
     },
   ];
+
+  /**
+   * kijito_update's work. Which memory is the current-state note comes from Kijito, never from the
+   * model's argument: from this session's one kijito_startup (its catch-up), or, when the session has
+   * not run one yet, from running it now as that one startup. Never a second startup in the session.
+   */
+  async function updateNote(content: string, asked: string | undefined, persona: string, signal?: AbortSignal): Promise<ToolResult> {
+    const client = await deps.client();
+    const opts = { timeoutMs, signal };
+    const key = SessionStartups.key(persona, deps.session);
+
+    let current = sessions.current(key);
+    if (!current) {
+      // Not bound to this call's signal: the startup belongs to the session, not to one tool call.
+      const out = await sessions.ensure(key, () => client.startup(persona, { timeoutMs: Math.max(timeoutMs, 20_000) }));
+      if (!out.ok) {
+        const err = out.error;
+        if (!(err instanceof KijitoError)) throw err;
+        return refusedUpdate(
+          "pointer_unreadable",
+          `your current-state note could not be looked up in Kijito (${redact(err.message)}), so nothing was changed.`,
+          { kind: err.kind, ...(err.status ? { status: err.status } : {}) },
+        );
+      }
+      current = sessions.current(key) ?? { state: "unknown" };
+    }
+    if (current.state === "unknown") {
+      return refusedUpdate(
+        "pointer_unreadable",
+        "this session's Kijito catch-up did not say which memory is your current-state note, so nothing was changed.",
+      );
+    }
+    if (asked !== undefined && (current.state !== "set" || !sameId(asked, current.id))) {
+      return current.state === "set"
+        ? refusedUpdate(
+            "not_current_state_note",
+            `this tool edits only your current-state note [${current.id}]; to fix another memory use kijito_correct.`,
+            { currentStateNote: current.id },
+          )
+        : refusedUpdate(
+            "not_current_state_note",
+            "this tool edits only your current-state note, and none is set yet (leave out the id to start one); " +
+              "to fix another memory use kijito_correct.",
+          );
+    }
+    // The read was awaited: the audience must still allow a write before the first one.
+    recheck("write", deps.caller, deps.policy);
+
+    if (current.state === "set") {
+      // Edit in place. The designation already names this note, and a PATCH keeps it.
+      const reply = await client.update(current.id, { content, persona }, opts);
+      const result = text(
+        `${untrustedToolText("reply", reply)}\nCurrent-state note: [${current.id}]. Its text was replaced in place; ` +
+          "the catch-up shows it first in each new session.",
+        { id: current.id, created: false, designated: true },
+      );
+      written.set(result, { id: current.id, designated: true });
+      return result;
+    }
+
+    // No current-state note yet: save one (tagged as Kijito's setup text tags it) and designate it.
+    const reply = await client.remember({ content, persona, tags: [SETUP_RECORD_TAG] }, opts);
+    const saved = untrustedToolText("reply", reply);
+    const noteId = /^\s*Deduplicated\b/.test(reply) ? undefined : firstMemoryId(reply);
+    if (!noteId) {
+      // Never designate a memory this call did not create.
+      deps.log("kijito: kijito_update saved a note but the reply named no new memory id");
+      const result: ToolResult = {
+        content: [{ type: "text", text: `${saved}\nkijito_update's reply named no new memory id, so no note was made the current-state note.` }],
+        details: { ok: false, updated: true, designated: false },
+      };
+      written.set(result, { designated: false });
+      return result;
+    }
+    try {
+      // The note was just written; the audience must still allow a write before the second one.
+      recheck("write", deps.caller, deps.policy);
+    } catch (err) {
+      if (err instanceof PolicyDenied) throw new DeniedAfterWrite(err.reason, err.message, { id: noteId, designated: false });
+      throw err;
+    }
+    try {
+      await client.setPointer(noteId, persona, opts);
+    } catch (err) {
+      const why = err instanceof KijitoError ? err.message : `Unexpected error: ${redact(err)}`;
+      deps.log(`kijito: kijito_update saved [${noteId}] but did not set it as the current-state note: ${redact(why)}`);
+      const result: ToolResult = {
+        content: [{ type: "text", text: `${saved}\nkijito_update saved note [${noteId}], but it was not made the current-state note. ${redact(why)}` }],
+        details: { ok: false, id: noteId, updated: true, designated: false, ...(err instanceof KijitoError ? { kind: err.kind, status: err.status } : {}) },
+      };
+      written.set(result, { id: noteId, designated: false });
+      return result;
+    }
+    // This session now knows its note: later updates edit it without another startup.
+    sessions.designated(key, noteId);
+    const result = text(`${saved}\nCurrent-state note: [${noteId}] (a new note). The catch-up shows it first in each new session.`, {
+      id: noteId,
+      created: true,
+      designated: true,
+    });
+    written.set(result, { id: noteId, designated: true });
+    return result;
+  }
 }
 
 class ParamError extends KijitoError {

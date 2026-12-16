@@ -11,10 +11,11 @@ import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { KijitoClient, KijitoError } from "./client.js";
 import { CLI_DESCRIPTOR, registerKijitoCommands } from "./cli.js";
 import { PLUGIN_ID, parseConfig, resolvePersona, type KijitoPluginConfig } from "./config.js";
-import { NO_KEY_NOTICE, createHooks, type AgentContextLike, type NoticeOutcome } from "./hooks.js";
+import { NO_KEY_NOTICE, createHooks, sessionMark, type AgentContextLike, type NoticeOutcome } from "./hooks.js";
 import { createProviderRuntime } from "./memory-runtime.js";
 import { redact, registerSecret } from "./redact.js";
 import { CONFIG_JSON_SCHEMA } from "./schema.js";
+import { SessionStartups } from "./session-startup.js";
 import { TOOL_NAMES, createTools } from "./tools.js";
 
 export default definePluginEntry({
@@ -118,6 +119,9 @@ export function register(api: OpenClawPluginApi): void {
   });
   if (mode === "memory-backend") return;
 
+  // Each session's one kijito_startup: the catch-up runs it, and kijito_update reads the note from it.
+  const sessions = new SessionStartups();
+
   api.registerTool(
     (ctx) =>
       createTools({
@@ -138,11 +142,13 @@ export function register(api: OpenClawPluginApi): void {
           assertInvocationCurrent: ctx.assertInvocationCurrent,
         },
         policy: cfg,
+        sessions,
+        session: sessionMark(ctx),
       }),
     { names: [...TOOL_NAMES], workspaceAccess: false },
   );
 
-  const hooks = createHooks({ cfg, client, persona, log: warn, notifyNoKey: (ctx, opts) => postNoKeyNotice(api, ctx, opts) });
+  const hooks = createHooks({ cfg, client, persona, log: warn, sessions, notifyNoKey: (ctx, opts) => postNoKeyNotice(api, ctx, opts) });
   // Covers the recall deadline, or the no-key notice's 2 s deadline, plus margin.
   const hookTimeoutMs = Math.max(cfg.recallTimeoutMs, 2500) + 1500;
   // Always registered: besides auto-recall and the catch-up, it adds the current-state line and,
