@@ -132,7 +132,78 @@ export function buildRecallBlock(
   return `${OPEN_TAG}\n${header}\n${lines.join("\n")}\n${CLOSE_TAG}`;
 }
 
-/** Bounded session catch-up block from kijito_startup text, quoted line by line. */
+// ---- the current-state note in a kijito_startup reply ------------------------------------------
+//
+// Kijito's catch-up puts the persona's designated current-state note in its own section,
+// `## Your current state (pointer [N])`, after a ~2.7k-character usage guide and the identity
+// section (and, for an unclaimed agent account, a notice above both). Memory text inside the reply
+// is fenced by the server (⟦UNTRUSTED … ⟧ … ⟦/UNTRUSTED … ⟧), so a header that only appears inside
+// a fence was written by someone, not by the server, and is ignored.
+
+/** An author-written span of the reply: one fenced body, on one line or several. */
+const FENCED_SPAN = /⟦UNTRUSTED\b[^⟧\n]*⟧[\s\S]*?⟦\/UNTRUSTED\b[^⟧\n]*⟧/g;
+const FENCE_OPEN = /⟦UNTRUSTED\b/;
+const POINTER_HEADER = /^## Your current state \(pointer \[(\d{1,19})\]\)[ \t]*$/m;
+/** The server's line for a persona with no current-state note (in `## Your Session`). */
+const NO_POINTER_LINE = /^No current-state pointer is designated for /m;
+const NEXT_SECTION = /^## /m;
+/** Engine prose in the pointer section that says nothing about the note itself: the fence
+ *  convention (this block carries its own untrusted label) and how the pointer was designated. */
+const SECTION_PROSE = [/^Blocks fenced with UNTRUSTED-DATA /, /^_The memory you designated as your current-state pointer/];
+
+/** The reply with every fenced span blanked (newlines kept), so offsets and lines still line up. */
+function maskFenced(text: string): string {
+  const masked = text.replace(FENCED_SPAN, (m) => m.replace(/[^\n]/g, " "));
+  // A fence with no close marker runs to the end: nothing after it is the server's.
+  const open = masked.search(FENCE_OPEN);
+  return open < 0 ? masked : masked.slice(0, open) + masked.slice(open).replace(/[^\n]/g, " ");
+}
+
+export type CurrentState =
+  /** The persona has a current-state note: its id, its section, and the reply without that section. */
+  | { state: "set"; id: string; section: string; rest: string }
+  /** The reply says the persona has no current-state note. */
+  | { state: "none" }
+  /** The reply says neither (memory content withheld, an older server, a partial reply). */
+  | { state: "unknown" };
+
+/** Finds the persona's current-state note in a kijito_startup reply. Never invents an id. */
+export function readCurrentState(text: string): CurrentState {
+  const masked = maskFenced(text);
+  const head = POINTER_HEADER.exec(masked);
+  if (head) {
+    const start = head.index;
+    const bodyStart = start + head[0].length;
+    const next = NEXT_SECTION.exec(masked.slice(bodyStart));
+    const end = next ? bodyStart + next.index : text.length;
+    return {
+      state: "set",
+      id: String(head[1]),
+      section: compactSection(text.slice(start, end), masked.slice(start, end)),
+      rest: `${text.slice(0, start).trimEnd()}\n\n${text.slice(end).trimStart()}`.trim(),
+    };
+  }
+  return NO_POINTER_LINE.test(masked) ? { state: "none" } : { state: "unknown" };
+}
+
+/** The pointer section without the engine's general prose (outside fences only), blank runs collapsed. */
+function compactSection(section: string, masked: string): string {
+  const lines = section.split("\n");
+  const maskedLines = masked.split("\n");
+  const kept = lines.filter((_, i) => !SECTION_PROSE.some((re) => re.test((maskedLines[i] ?? "").trim())));
+  return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function clipBlock(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return max < 2 ? "" : `${text.slice(0, max - 1).trimEnd()}…`;
+}
+
+/**
+ * Bounded session catch-up block from kijito_startup text, quoted line by line. When the reply
+ * carries the persona's current-state note, the block opens with `Current-state note: [N]` and that
+ * section (trimmed to fit), and the rest of the reply fills what budget remains.
+ */
 export function buildStartupBlock(text: string, budget: number): string | undefined {
   const trimmed = text.trim();
   if (!trimmed) return undefined;
@@ -141,9 +212,25 @@ export function buildStartupBlock(text: string, budget: number): string | undefi
   const header = `Kijito catch-up for this session (kijito_startup returns the full text). ${UNTRUSTED_NOTICE}`;
   const room = budget - open.length - close.length - header.length - 3;
   if (room < 80) return undefined;
-  const body = quoteLines(trimmed);
-  const clipped = body.length > room ? `${body.slice(0, room - 1).trimEnd()}…` : body;
-  return `${open}\n${header}\n${clipped}\n${close}`;
+
+  const parts: string[] = [];
+  let left = room;
+  // Each part after the first also costs the newline that joins it.
+  const add = (part: string) => {
+    const clipped = clipBlock(part, left - (parts.length ? 1 : 0));
+    if (!clipped) return;
+    left -= clipped.length + (parts.length ? 1 : 0);
+    parts.push(clipped);
+  };
+  const current = readCurrentState(trimmed);
+  if (current.state === "set") {
+    add(`Current-state note: [${current.id}]`);
+    add(quoteLines(current.section));
+    if (current.rest) add(quoteLines(current.rest));
+  } else {
+    add(quoteLines(trimmed));
+  }
+  return `${open}\n${header}\n${parts.join("\n")}\n${close}`;
 }
 
 /** Formats recall results for a tool reply (fuller than the auto-recall block). */

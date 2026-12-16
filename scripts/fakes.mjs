@@ -1,7 +1,49 @@
 // Local fakes for the integration test: a Kijito API and an OpenAI-compatible
 // model endpoint whose replies are scripted. Nothing here talks to the internet.
 
+import fs from "node:fs";
 import http from "node:http";
+
+/** Texts kijito_startup sends, copied from the Kijito engine (the unit tests use the same file). */
+const STARTUP_TEXTS = JSON.parse(fs.readFileSync(new URL("../test/fixtures/kijito-startup.json", import.meta.url), "utf8"));
+
+let fenceNonce = 0;
+function fence(body, { id, source, trust = "memory-content", inline = false }) {
+  const n = `n${(++fenceNonce).toString(16).padStart(8, "0")}`;
+  const open = `⟦UNTRUSTED${id !== undefined ? ` id=${id}` : ""} src=${source} trust=${trust} n=${n}⟧`;
+  const close = `⟦/UNTRUSTED n=${n}⟧`;
+  return inline ? `${open} ${body.split(/\s+/).join(" ")} ${close}` : `${open}\n${body}\n${close}`;
+}
+
+/**
+ * A kijito_startup reply in Kijito's real order and size: the unclaimed-account notice, the 2,717-character
+ * usage guide, the identity section, then the persona's current-state section (or the line saying none is
+ * designated), then recall.
+ */
+export function startupText({ persona, pointer, recall = [] }) {
+  const sections = [STARTUP_TEXTS.accountNotice, STARTUP_TEXTS.essentialGuide];
+  sections.push(["## Your Identity\n", `Persona: ${fence(persona, { source: "persona-label", trust: "persona-label", inline: true })}`, "Project: (global)"].join("\n"));
+  if (pointer) {
+    sections.push(
+      [
+        `## Your current state (pointer [${pointer.id}])\n`,
+        `${STARTUP_TEXTS.fencePreamble}\n`,
+        `${STARTUP_TEXTS.pointerDesignated}\n`,
+        `[${pointer.id}] imp=0.50 (2026-12-15T10:00:00+00:00)`,
+        fence(pointer.content, { id: pointer.id, source: `persona:${persona}` }),
+      ].join("\n"),
+    );
+  }
+  const nudge = pointer ? "" : `\n${STARTUP_TEXTS.noPointerNudge.replaceAll("{persona}", persona)}`;
+  sections.push(
+    `## Your Session\nPersona: ${persona}\nProject: (global)\nForgetting: halflife=30d, permanent threshold=0.85\n` +
+      `Capabilities: full (recall, remember, update, correct, fade, dream, hive)${nudge}`,
+  );
+  if (recall.length) {
+    sections.push("## Recall\n\n" + recall.map((m) => `[${m.id}] 0.812 ${persona}: ${fence(m.content, { id: m.id, source: `persona:${m.owner ?? persona}` })}`).join("\n"));
+  }
+  return sections.join("\n\n");
+}
 
 function readBody(req) {
   return new Promise((resolve) => {
@@ -49,7 +91,7 @@ export async function startFakeKijito({ key, claimUrl }) {
         return send(res, 200, { result: `Deduplicated — NO new memory was created. Returned id [${twin.id}] is an EXISTING memory (reinforced, not rewritten).` });
       }
       const id = nextId++;
-      memories.set(id, { id, score: 0.5, content: body.content, owner: body.persona });
+      memories.set(id, { id, score: 0.5, content: body.content, owner: body.persona, ...(body.tags ? { tags: body.tags } : {}) });
       return send(res, 200, { result: `Remembered [${id}] for ${body.persona}.` });
     }
     if (req.method === "POST" && url.pathname === "/api/persona/pointer") {
@@ -60,7 +102,16 @@ export async function startFakeKijito({ key, claimUrl }) {
       return send(res, 200, { result: `Current-state pointer for ${body.persona} is now [${mem.id}].` });
     }
     if (url.pathname === "/mcp") {
-      return send(res, 200, { jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "IDENTITY: it-agent. CURRENT STATE: testing the OpenClaw plugin." }] } });
+      // Like Kijito: the persona's designated note comes first, after the guide and identity.
+      const persona = body.params?.arguments?.persona ?? "";
+      const pointerId = pointers.get(persona);
+      const note = pointerId !== undefined ? memories.get(pointerId) : undefined;
+      const text = startupText({
+        persona,
+        pointer: note ? { id: note.id, content: note.content } : undefined,
+        recall: [...memories.values()].filter((m) => m.id !== pointerId).slice(0, 2),
+      });
+      return send(res, 200, { jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text }] } });
     }
     const m = /^\/api\/memory\/(\d+)$/.exec(url.pathname);
     if (m) {

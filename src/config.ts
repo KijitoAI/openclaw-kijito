@@ -5,6 +5,12 @@ import { DEFAULT_BASE_URL } from "./client.js";
 export const PLUGIN_ID = "kijito";
 export const KEY_ENV_VAR = "KIJITO_API_KEY";
 export const FALLBACK_PERSONA = "openclaw-agent";
+/**
+ * The tag Kijito's own setup text puts on its setup records and on a current-state note (engine
+ * config.SETUP_RECORD_TAG): a record the agent keeps about itself, which recall ranks below the
+ * person's own memories and the onboarding steps never count as the person's first memory.
+ */
+export const SETUP_RECORD_TAG = "kijito-setup";
 
 export interface KijitoPluginConfig {
   /** Resolved API key, or undefined when none is configured. Never logged. */

@@ -15,8 +15,7 @@ import { redact } from "./redact.js";
 /** The system-prompt line that asks the agent to keep its current-state note current (owner turns only). */
 export const STATE_NOTE_LINE =
   "Kijito memory: keep one current-state note with the work in progress and the next step. " +
-  "When either changes, save it with kijito_update (pass the note's id if the catch-up shows one); " +
-  "the next session's catch-up shows it first.";
+  "When either changes, save it with kijito_update; the next session's catch-up shows it first.";
 
 /** What the person sees, once per session, when no Kijito key is configured. Contains nothing secret. */
 export const NO_KEY_NOTICE = "Kijito memory is off: run `openclaw kijito init` to turn it on.";
@@ -61,6 +60,8 @@ export interface AgentContextLike {
   memoryAudience?: { kind: string; agentId?: string };
   assertMemoryAudienceCurrent?: () => void;
   hookInvocation?: { assertActive?: () => void };
+  /** Tool names the model can call this turn, when the host says (OpenClaw documents it on agent_end). */
+  toolNames?: readonly string[];
 }
 
 const MAX_QUERY_CHARS = 1000;
@@ -95,26 +96,30 @@ export function createHooks(deps: HookDeps) {
       .catch((err) => ({ error: redact(err instanceof Error ? err.message : err) }));
 
   /**
-   * No key: tell the person once per session. The notice holds no memory and nothing secret, so it is
-   * shown wherever the conversation is not known to be shared (a group, or someone other than the owner,
-   * who cannot run init anyway). The host shows it without the model; if it cannot, the agent says it.
+   * No key: tell the person once per session, on a turn they started. The notice holds no memory and
+   * nothing secret. In the owner's private conversation it is also delivered to the chat's channel,
+   * and if the host cannot show it the agent is asked to say it. Where OpenClaw could not say who is
+   * listening, it is posted to the session's transcript only; in a group, or to someone other than
+   * the owner (who cannot run init anyway), nothing is shown.
    */
   const noKeyTurn = async (ctx: AgentContextLike): Promise<PromptBuildResult | undefined> => {
-    if (ctx.trigger === "heartbeat") return undefined;
+    // Heartbeats, cron runs, memory flushes and other host-started runs have no person to tell.
+    if (ctx.trigger && ctx.trigger !== "user") return undefined;
     const session = sessionMark(ctx);
     if (!session || noticedSessions.has(session)) return undefined;
     if (ctx.memoryAudience?.kind === "conversation") return undefined;
+    const ownerPrivate = ctx.memoryAudience?.kind === "owner-private";
     remember(noticedSessions, session);
     const outcome: NoticeOutcome | "timeout" = deps.notifyNoKey
       ? await withDeadline<NoticeOutcome | "timeout">(
-          deps.notifyNoKey(ctx, { deliver: true }).catch((): NoticeOutcome => "failed"),
+          deps.notifyNoKey(ctx, { deliver: ownerPrivate }).catch((): NoticeOutcome => "failed"),
           NOTICE_TIMEOUT_MS,
           "timeout",
         )
       : "unsupported";
     // A notice still in flight may yet be shown; asking the agent too could say it twice.
     if (outcome === "posted" || outcome === "skipped" || outcome === "timeout") return undefined;
-    return { appendSystemContext: NO_KEY_AGENT_LINE };
+    return ownerPrivate ? { appendSystemContext: NO_KEY_AGENT_LINE } : undefined;
   };
 
   /**
@@ -141,6 +146,17 @@ export function createHooks(deps: HookDeps) {
     );
   };
 
+  /**
+   * The current-state line, decided at the moment it is returned: only where the agent may write (the
+   * owner's private conversation), and only when kijito_update is among the turn's tools if the host
+   * says which tools those are.
+   */
+  const stateLineFor = (ctx: AgentContextLike): string | undefined => {
+    if (!decide("write", ctx, cfg).allowed) return undefined;
+    if (Array.isArray(ctx.toolNames) && !ctx.toolNames.includes("kijito_update")) return undefined;
+    return STATE_NOTE_LINE;
+  };
+
   const beforePromptBuild = async (event: PromptBuildEvent, ctx: AgentContextLike): Promise<PromptBuildResult | undefined> => {
     const client = await deps.client();
     if (!client) {
@@ -153,9 +169,10 @@ export function createHooks(deps: HookDeps) {
     if (ctx.trigger === "heartbeat") return undefined;
     // Same policy as the tools and the memory runtime, from the host-stamped hook context.
     if (!decide("read", ctx, cfg).allowed) return undefined;
-    // The current-state line goes only where the agent may write (the owner's private conversation).
-    const stateLine = decide("write", ctx, cfg).allowed ? STATE_NOTE_LINE : undefined;
-    if (!cfg.autoRecall && !cfg.startupOnSessionStart) return stateLine ? { appendSystemContext: stateLine } : undefined;
+    if (!cfg.autoRecall && !cfg.startupOnSessionStart) {
+      const line = stateLineFor(ctx);
+      return line ? { appendSystemContext: line } : undefined;
+    }
 
     const persona = deps.persona(ctx.agentId);
     const session = sessionMark(ctx);
@@ -200,14 +217,16 @@ export function createHooks(deps: HookDeps) {
       });
       if (b) blocks.push(b);
     }
-    if (blocks.length === 0) return stateLine ? { appendSystemContext: stateLine } : undefined;
+    // Everything below is decided again after the awaited I/O: the turn may have ended, or the audience
+    // changed while Kijito answered. Never add memory, or the current-state line, to a turn that lost access.
     try {
       ctx.hookInvocation?.assertActive?.();
     } catch {
       return undefined;
     }
-    // The audience may have changed while Kijito answered; never add memory to a turn that lost access.
     if (!decide("read", ctx, cfg).allowed) return undefined;
+    const stateLine = stateLineFor(ctx);
+    if (blocks.length === 0) return stateLine ? { appendSystemContext: stateLine } : undefined;
     return { prependContext: blocks.join("\n\n"), ...(stateLine ? { appendSystemContext: stateLine } : {}) };
   };
 

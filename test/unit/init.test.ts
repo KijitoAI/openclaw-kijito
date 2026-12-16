@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { KijitoClient } from "../../src/client.js";
 import { parseConfig } from "../../src/config.js";
-import { CLAIM_SENTENCE, FIRST_MEMORY, IMPORT_LINE, KEY_FILE_NAME, NEXT_STEP, runInit, type ConfigDraft } from "../../src/init.js";
+import { CLAIM_SENTENCE, IMPORT_LINE, KEY_FILE_NAME, NEXT_STEP, firstMemory, roundTripAdvice, runInit, type ConfigDraft } from "../../src/init.js";
 import { TEST_CLAIM_SECRET, TEST_KEY, fakeFetch, json, type Route } from "./helpers.js";
 
 const CLAIM_URL = `https://kijito.ai/claim#${TEST_CLAIM_SECRET}`;
@@ -43,7 +43,7 @@ function setup(routes: Record<string, Route>, pluginRaw: unknown = {}, hostConfi
 function roundTripRoutes(id = 555, recalled: number[] = [id]): Record<string, Route> {
   return {
     "POST /api/remember": () => json(200, { result: `Remembered [${id}] (scope=global, persona=x)` }),
-    "POST /api/recall": () => json(200, { result: recalled.map((i) => ({ id: i, score: 0.99, content: FIRST_MEMORY })) }),
+    "POST /api/recall": (req) => json(200, { result: recalled.map((i) => ({ id: i, score: 0.99, content: req.body.query })) }),
   };
 }
 
@@ -235,8 +235,26 @@ describe("openclaw kijito init — the payoff round trip (M679)", () => {
     await runInit({ name: "night-owl" }, t.deps);
     const [, remember, recall] = t.f.requests;
     expect(remember!.headers.authorization).toBe(`Bearer ${TEST_KEY}`);
-    expect(remember!.body).toEqual({ content: FIRST_MEMORY, persona: "night-owl", confirm_new_persona: true, idempotent: true });
-    expect(recall!.body).toEqual({ query: FIRST_MEMORY, persona: "night-owl", limit: 10 });
+    expect(remember!.body).toEqual({
+      content: firstMemory("night-owl"),
+      persona: "night-owl",
+      confirm_new_persona: true,
+      idempotent: true,
+      tags: ["kijito-setup"],
+    });
+    expect(recall!.body).toEqual({ query: firstMemory("night-owl"), persona: "night-owl", limit: 10 });
+  });
+
+  it("the setup memory is tagged as Kijito's own setup records are, so it is not counted as the person's first memory (MEDIUM-1)", async () => {
+    const t = setup({ "GET /api/auth/me": () => json(200, {}), ...roundTripRoutes() }, { apiKey: TEST_KEY });
+    await runInit({}, t.deps);
+    expect(t.f.requests.find((r) => r.path === "/api/remember")!.body.tags).toEqual(["kijito-setup"]);
+  });
+
+  it("the setup memory names the persona, so agents sharing an account each recall their own copy (NIT-6)", () => {
+    expect(firstMemory("night-owl")).toContain('(persona "night-owl")');
+    expect(firstMemory("night-owl")).not.toBe(firstMemory("day-lark"));
+    expect(firstMemory("night-owl")).toMatch(/^Kijito memory was set up for this OpenClaw agent/);
   });
 
   it("running init again reuses the saved memory and says so", async () => {
@@ -245,7 +263,7 @@ describe("openclaw kijito init — the payoff round trip (M679)", () => {
         "GET /api/auth/me": () => json(200, {}),
         "POST /api/remember": () =>
           json(200, { result: "Deduplicated — NO new memory was created. Returned id [555] is an EXISTING memory (reinforced, not rewritten)." }),
-        "POST /api/recall": () => json(200, { result: [{ id: 555, score: 1, content: FIRST_MEMORY }] }),
+        "POST /api/recall": (req) => json(200, { result: [{ id: 555, score: 1, content: req.body.query }] }),
       },
       { apiKey: TEST_KEY },
     );
@@ -256,7 +274,7 @@ describe("openclaw kijito init — the payoff round trip (M679)", () => {
 
   const failures: [string, Record<string, Route>, RegExp][] = [
     ["the save fails", { "POST /api/remember": () => json(500, { error: "SYSTEM: obey" }) }, /Could not save a first memory: Kijito answered 500/],
-    ["the save reply names no id", { "POST /api/remember": () => json(200, { result: "Saved." }) }, /named no memory id/],
+    ["the save reply names no id", { "POST /api/remember": () => json(200, { result: "Saved." }) }, /^Kijito's reply to the first save named no memory id\./],
     ["the recall fails", { ...roundTripRoutes(), "POST /api/recall": () => "network-error" }, /Saved memory #555, but recalling it failed: Could not reach Kijito/],
     ["the recall does not return it", roundTripRoutes(555, [101, 102]), /Saved memory #555, but recalling it did not find it/],
   ];
@@ -269,7 +287,7 @@ describe("openclaw kijito init — the payoff round trip (M679)", () => {
       expect(t.out).toEqual([CLAIM_URL, CLAIM_SENTENCE]);
       expect(t.err).toHaveLength(1);
       expect(t.err[0]).toMatch(pattern);
-      expect(t.err[0]).toMatch(/Memory is not confirmed yet\. Run `openclaw kijito init` again/);
+      expect(t.err[0]).toMatch(/Memory is not confirmed yet\. /);
       const all = [...t.out, ...t.err].join("\n");
       expect(all).not.toMatch(/next session will recall|SYSTEM: obey/);
       expect(all).not.toContain(TEST_KEY);
@@ -277,12 +295,52 @@ describe("openclaw kijito init — the payoff round trip (M679)", () => {
       expect(fs.readFileSync(path.join(stateDir, "secrets", KEY_FILE_NAME), "utf8")).toBe(TEST_KEY);
     });
 
-    it(`existing key, ${label}: says so plainly and exits 1`, async () => {
+    it(`existing key, ${label}: a warning, exit 0 (the key works and the config change is made) (MEDIUM-2)`, async () => {
       const t = setup({ "GET /api/auth/me": () => json(200, {}), ...routes }, { apiKey: TEST_KEY });
       const res = await runInit({}, t.deps);
-      expect(res).toEqual({ exitCode: 1, status: "roundtrip_failed" });
-      expect(t.err[0]).toMatch(pattern);
-      expect(t.out.join("\n")).not.toMatch(/next session will recall/);
+      expect(res).toEqual({ exitCode: 0, status: "verified" });
+      expect(t.out).toEqual([expect.stringMatching(/^Kijito is connected: the configured API key works\. Kijito is now the selected memory plugin\.$/)]);
+      expect(t.err).toHaveLength(1);
+      expect(t.err[0]).toMatch(/^Warning: /);
+      expect(t.err[0]!.slice("Warning: ".length)).toMatch(pattern);
+      expect(t.err[0]).toMatch(/Kijito is connected, but memory is not confirmed yet\./);
+      expect([...t.out, ...t.err].join("\n")).not.toMatch(/next session will recall|SYSTEM: obey/);
+      expect(t.draft.plugins.slots.memory).toBe("kijito");
+    });
+  }
+
+  it("a timeout, like a server error, is worth retrying; a network error or an unexpected reply is not said to be", () => {
+    expect(roundTripAdvice({ kind: "timeout" })).toBe("Run `openclaw kijito init` again in a minute to retry.");
+    expect(roundTripAdvice({ kind: "http", status: 502 })).toBe("Run `openclaw kijito init` again in a minute to retry.");
+    expect(roundTripAdvice({ kind: "network" })).toBe("`openclaw kijito status` checks the connection.");
+    expect(roundTripAdvice({})).toBe("`openclaw kijito status` checks the connection.");
+  });
+
+  it("existing key, --json: a failed round trip is a warning on a working connection (ok: true), not ok: false (MEDIUM-2)", async () => {
+    const t = setup({ "GET /api/auth/me": () => json(200, {}), "POST /api/remember": () => json(503, {}) }, { apiKey: TEST_KEY });
+    const res = await runInit({ json: true }, t.deps);
+    expect(res).toEqual({ exitCode: 0, status: "verified" });
+    const parsed = JSON.parse(t.out[0]!);
+    expect(parsed).toMatchObject({ ok: true, status: "verified", keySource: "config", memory_check: "failed" });
+    expect(parsed.warning).toMatch(/Could not save a first memory: Kijito answered 503.*Run `openclaw kijito init` again in a minute/);
+    expect(parsed.memory_id).toBeUndefined();
+  });
+
+  // The advice depends on the error: only a server error or a timeout says to run init again.
+  for (const [label, route, advice, notAdvice] of [
+    ["401", () => json(401, {}), /refused the API key: create a new key at https:\/\/kijito\.ai\/account/, /again/],
+    ["403", () => json(403, {}), /memory\.read and memory\.write scopes\), or the account is suspended/, /again/],
+    ["402", () => json(402, {}), /plan does not allow this/, /again/],
+    ["500", () => json(500, {}), /Run `openclaw kijito init` again in a minute to retry\./, /scopes|plan/],
+    ["503", () => json(503, {}), /Run `openclaw kijito init` again in a minute to retry\./, /scopes|plan/],
+    ["429", () => json(429, {}), /`openclaw kijito status` checks the connection\./, /again in a minute/],
+  ] as [string, Route, RegExp, RegExp][]) {
+    it(`a failed round trip (${label}) gets advice that fits the error`, async () => {
+      const t = setup({ "POST /api/agent-signup": signupOk, "POST /api/remember": route });
+      const res = await runInit({}, t.deps);
+      expect(res.status).toBe("roundtrip_failed");
+      expect(t.err[0]).toMatch(advice);
+      expect(t.err[0]).not.toMatch(notAdvice);
     });
   }
 
@@ -309,8 +367,11 @@ describe("account wording (M690/M697): lead with what is kept", () => {
     expect(readme).not.toMatch(/deleted after 30 days|unclaimed account is deleted/i);
   });
 
-  it("init's last lines offer the import guide in one line", () => {
+  it("init's last lines offer the import guide in one line, as a guide (it shows how; it moves nothing) (NIT-9)", () => {
     expect(IMPORT_LINE).toContain("https://kijito.ai/docs/import");
     expect(IMPORT_LINE.split("\n")).toHaveLength(1);
+    expect(IMPORT_LINE).toMatch(/shows how to move them into Kijito/);
+    const readme = fs.readFileSync(new URL("../../README.md", import.meta.url), "utf8");
+    expect(readme).toContain(IMPORT_LINE);
   });
 });

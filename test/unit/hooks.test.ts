@@ -3,6 +3,7 @@ import { KijitoClient } from "../../src/client.js";
 import { parseConfig } from "../../src/config.js";
 import { NO_KEY_AGENT_LINE, NO_KEY_NOTICE, STATE_NOTE_LINE, extractExplicitFacts, createHooks, pickQuery, type NoticeOutcome } from "../../src/hooks.js";
 import { TEST_KEY, captureLog, fakeFetch, json, type Route } from "./helpers.js";
+import { startupReply as realStartupReply } from "./startup-fixture.js";
 
 const MEMS = [
   { id: 101, score: 0.82, content: "The deploy script needs NODE_ENV=production.", owner: "bot" },
@@ -245,6 +246,38 @@ describe("current-state line in the system prompt (M683)", () => {
     expect(res?.appendSystemContext).toBeUndefined();
   });
 
+  it("is not added when the host lists the turn's tools without kijito_update (NIT-4)", async () => {
+    const t = setup({ "POST /api/recall": () => json(200, { result: MEMS }) }, { startupOnSessionStart: false });
+    const without = await t.hooks.beforePromptBuild({ prompt: "deploy" }, { ...OWNER, toolNames: ["kijito_recall", "read"] });
+    expect(without?.prependContext).toContain("[memory 101]");
+    expect(without?.appendSystemContext).toBeUndefined();
+    const withIt = await t.hooks.beforePromptBuild({ prompt: "deploy" }, { ...OWNER, toolNames: ["kijito_update"] });
+    expect(withIt?.appendSystemContext).toBe(STATE_NOTE_LINE);
+  });
+
+  it("is decided after Kijito answers: a turn that lost access while recall ran gets no line (NIT-5)", async () => {
+    let revoked = false;
+    const ctx = {
+      ...OWNER,
+      assertMemoryAudienceCurrent: () => {
+        if (revoked) throw new Error("session reset");
+      },
+    };
+    for (const result of [[], MEMS]) {
+      revoked = false;
+      const t = setup(
+        {
+          "POST /api/recall": () => {
+            revoked = true;
+            return json(200, { result });
+          },
+        },
+        { startupOnSessionStart: false },
+      );
+      expect(await t.hooks.beforePromptBuild({ prompt: "deploy" }, ctx)).toBeUndefined();
+    }
+  });
+
   it("is not added in an unknown audience, a group, or a heartbeat turn", async () => {
     const t = setup({ "POST /api/recall": () => json(200, { result: MEMS }) }, { startupOnSessionStart: false });
     expect(await t.hooks.beforePromptBuild({ prompt: "deploy" }, { sessionKey: "u" })).toBeUndefined();
@@ -309,10 +342,28 @@ describe("no key configured: the person sees that memory is off (M684 b)", () =>
     expect(t.notified).toHaveLength(0);
   });
 
-  it("is shown where the host cannot say who is listening: it reveals nothing private", async () => {
+  it("where the host cannot say who is listening, it goes to the transcript only, and the agent is never asked to say it", async () => {
     const t = noKey("posted");
     await t.hooks.beforePromptBuild({ prompt: "hi" }, { sessionKey: "agent:main:x", sessionId: "u-1", trigger: "user" });
     expect(t.notified).toHaveLength(1);
+    expect(t.delivered).toEqual([false]);
+    for (const outcome of ["unsupported", "failed"] as const) {
+      const u = noKey(outcome);
+      expect(await u.hooks.beforePromptBuild({ prompt: "hi" }, { sessionKey: "agent:main:x", sessionId: "u-2", trigger: "user" })).toBeUndefined();
+      expect(u.delivered).toEqual([false]);
+    }
+  });
+
+  it("only a turn the person started shows it: cron, memory-flush and other host runs do not", async () => {
+    const t = noKey("unsupported");
+    for (const trigger of ["cron", "memory", "manual", "event", "overflow"]) {
+      expect(await t.hooks.beforePromptBuild({ prompt: "tick" }, turn(`bg-${trigger}`, { trigger }))).toBeUndefined();
+    }
+    expect(t.notified).toHaveLength(0);
+    // A host that does not say what started the turn is treated as the person's turn.
+    expect(await t.hooks.beforePromptBuild({ prompt: "hi" }, turn("no-trigger", { trigger: undefined }))).toEqual({
+      appendSystemContext: NO_KEY_AGENT_LINE,
+    });
   });
 
   it("skips heartbeat turns and turns with no session", async () => {
@@ -380,6 +431,23 @@ describe("no key configured: the person sees that memory is off (M684 b)", () =>
   it("with no notice API at all, the agent says it", async () => {
     const hooks = createHooks({ cfg: parseConfig({}, {}), client: async () => undefined, persona: () => "bot", log: () => {} });
     expect(await hooks.beforePromptBuild({ prompt: "hi" }, turn("n-1"))).toEqual({ appendSystemContext: NO_KEY_AGENT_LINE });
+  });
+});
+
+describe("the catch-up opens with the current-state note (HIGH-1)", () => {
+  it("with Kijito's real reply order and the default budget, the first turn's catch-up names the note and shows it", async () => {
+    const note = "Now: migrating the billing tests. Next: review the PR.";
+    const t = setup({
+      "POST /mcp": () => startupReply(realStartupReply({ pointer: { id: 4242, content: note } })),
+      "POST /api/recall": () => json(200, { result: MEMS }),
+    });
+    const res = await t.hooks.beforePromptBuild({ prompt: "where were we?" }, { ...OWNER, sessionKey: "s1", sessionId: "one" });
+    const context = res!.prependContext!;
+    const catchUp = context.slice(0, context.indexOf("</kijito-catch-up>") + "</kijito-catch-up>".length);
+    expect(catchUp.length).toBeLessThanOrEqual(t.cfg.startupMaxChars);
+    expect(catchUp.split("\n")[2]).toBe("Current-state note: [4242]");
+    expect(catchUp).toContain(`> ${note}`);
+    expect(context).toContain("[memory 101]");
   });
 });
 

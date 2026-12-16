@@ -14,8 +14,9 @@ so the agent can:
 - **fade** what no longer matters.
 
 Before each turn, the plugin recalls the memories that relate to the person's message and adds them to the context,
-labelled with their ids. On the first turn of a session it adds a short catch-up (the agent's current-state note and
-recent memories). The agent keeps that current-state note up to date with `kijito_update`.
+labelled with their ids. On the first turn of a session it adds a short catch-up that opens with the agent's
+current-state note (its id and text), then the rest of Kijito's catch-up as space allows. The agent keeps that note up
+to date with `kijito_update`.
 
 There is no sign-up page and no key to copy: `openclaw kijito init` signs the agent up itself, prints one link for its
 person to claim the account, then saves one memory and recalls it so you know memory works.
@@ -51,7 +52,7 @@ https://kijito.ai/claim#...
 Open this link to claim the Kijito account: the account is kept, claimed or not, and claiming adds a password, recovery codes and the web dashboard.
 Saved memory #1234. Your next session will recall it.
 Next: start a new session (/new) and ask your agent what it remembers.
-Already keep notes in a file such as MEMORY.md? https://kijito.ai/docs/import moves them into Kijito.
+Already keep notes in a file such as MEMORY.md? https://kijito.ai/docs/import shows how to move them into Kijito.
 ```
 
 The account is kept whether or not it is claimed. Claiming adds a password, recovery codes and the web dashboard,
@@ -59,8 +60,15 @@ where the person can read, search and export what the agent saved. The agent's k
 
 With a key already configured, `init` checks it with one cheap authenticated call instead of signing up again, then
 saves and recalls the same memory and prints the same last lines. Running `init` again does not save that memory twice.
+The memory names the agent's persona and carries Kijito's setup tag (`kijito-setup`), so Kijito does not count it as
+the person's own first memory.
 
-If saving or recalling that memory fails, `init` says what failed, does not claim that memory works, and exits 1.
+If saving or recalling that memory fails, `init` says what failed and does not claim that memory works. After a fresh
+sign-up it exits 1 (`roundtrip_failed`). With a key that was already configured it prints a warning and exits 0: the
+key works and the config change is already made, so a step such as `openclaw kijito init && openclaw gateway` goes on
+(`--json` reports `ok: true` with `memory_check: "failed"` and the warning). The advice fits the error: a refused key
+(401) needs a new key, a key without the memory scopes or a suspended account (403) needs the key or the account
+checked, a plan limit (402) needs the plan; only a server error or a timeout says to run `init` again.
 
 Options: `--name <name>`, `--email <address>` (Kijito also emails the claim link there), `--base-url <url>`,
 `--json`.
@@ -73,12 +81,14 @@ create a key there).
 whether it works.
 
 With no key configured, memory is off, and each new session shows the person one line: "Kijito memory is off: run
-`openclaw kijito init` to turn it on." It is an OpenClaw session notice, posted when the session starts and again on
-its first turn (OpenClaw keeps one copy), so the model does not see it. A direct chat with the owner on a messaging
-channel also receives it on that channel; a group chat, or a chat with anyone else, does not. If OpenClaw cannot post the
-notice on that first turn, the agent is asked to say the same sentence in its first reply instead. One gap: on
-OpenClaw before 2026.12.1, before `init` has run, a one-off embedded run (`openclaw agent --local`) shows nothing,
-because those runs start no Gateway session and the plugin has no conversation access yet.
+`openclaw kijito init` to turn it on." It is an OpenClaw session notice, posted to the session's transcript when the
+session starts and again on the first turn the person starts (OpenClaw keeps one copy), so the model does not see it.
+A direct chat with the owner on a messaging channel also receives it on that channel. A group chat, a chat with
+anyone else, a conversation OpenClaw cannot place, and a heartbeat, cron or other background run do not: there it is
+at most a line in the session's transcript. If OpenClaw cannot post the notice on the first turn of the owner's private
+conversation, the agent is asked to say the same sentence in its first reply instead. One gap: on OpenClaw before 2026.12.1, before
+`init` has run, a one-off embedded run (`openclaw agent --local`) shows nothing, because those runs start no Gateway
+session and the plugin has no conversation access yet.
 
 ### Using a key you already have
 
@@ -128,7 +138,7 @@ All keys live under `plugins.entries.kijito.config`.
 | `kijito_correct` | Retires a wrong memory as believed-false and saves the corrected text linked to it. |
 | `kijito_fade` | Takes a memory out of recall without marking it false; recoverable. |
 | `kijito_startup` | Returns the agent's catch-up: identity, current-state note, recent memories, goals. |
-| `kijito_update` | Replaces the text of the agent's current-state note in place (or saves a new one) and makes it the note the catch-up shows first. |
+| `kijito_update` | Edits the agent's current-state note, the one the catch-up shows first: replaces its text in place, or saves the first one when there is none (tagged `kijito-setup`, as Kijito's own setup text tags it). It looks the note up in Kijito on every call and refuses any other memory's id; `kijito_correct` changes other memories. |
 
 In a private conversation with the owner, the system prompt carries one line asking the agent to keep its
 current-state note current with `kijito_update`.
@@ -147,13 +157,14 @@ the conversation.
 ## Privacy: what is sent to Kijito, and when
 
 - **Sign-up (`init`, once):** the agent's name, the tag `openclaw`, and the email address if you pass `--email`.
-- **`init`'s check:** one fixed sentence saved as a memory ("Kijito memory was set up for this OpenClaw agent ...")
-  and one search for it.
+- **`init`'s check:** one fixed sentence naming the persona, saved as a memory tagged `kijito-setup` ("Kijito memory
+  was set up for this OpenClaw agent (persona ...) ..."), and one search for it.
 - **Before each turn (auto-recall):** the person's latest message (at most its first 1,000 characters) and the
   persona name, to search memory. Skipped for heartbeat turns.
 - **First turn of a session:** the persona name, to fetch the catch-up.
 - **When the agent calls a tool:** exactly what the tool call carries (the memory text to save, correct or update, a
-  search query, a memory id).
+  search query, a memory id). `kijito_update` also fetches the catch-up first, with the persona name, to find which
+  memory is the current-state note.
 - **Auto-capture, only if you turn it on:** the short explicit facts described above.
 
 Nothing else: no transcripts, no files, no tool results, no system prompt.
@@ -204,8 +215,9 @@ The integration test expects OpenClaw at `.openclaw-test/oc/node_modules/opencla
 
 Tested with OpenClaw 2026.11.10 through 2026.12.6 (the integration suite runs on each).
 
-To publish a release to ClawHub, run `scripts/clawhub-publish.sh` from a clean checkout of the release commit after
-`npm run build`. It passes the listing's topics and the source commit; add `--dry-run --json` to preview without
+To publish a release to ClawHub, run `scripts/clawhub-publish.sh` from a fresh checkout of the release commit. It
+refuses a tree with uncommitted or untracked changes, runs `npm ci` and `npm run build` itself, and publishes with a
+pinned ClawHub CLI (0.28.0), the listing's topics and the source commit; add `--dry-run --json` to preview without
 uploading.
 
 ## License

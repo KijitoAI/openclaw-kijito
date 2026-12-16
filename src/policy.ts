@@ -33,13 +33,21 @@ export interface TrustedCallerContext {
   memoryAudience?: { kind: string; agentId?: string };
   senderIsOwner?: boolean;
   assertMemoryAudienceCurrent?: () => void;
+  /** The host's live check that this tool call and the plugin are still current (tool calls only). */
+  assertInvocationCurrent?: () => void;
 }
 
 export type PolicyConfig = Pick<KijitoPluginConfig, "recallInSharedConversations" | "allowUnknownAudience">;
 
 export type Decision = { allowed: true } | { allowed: false; reason: DenyReason; message: string };
 
-export type DenyReason = "shared_conversation" | "not_owner" | "unknown_audience" | "audience_mismatch" | "stale_audience";
+export type DenyReason =
+  | "shared_conversation"
+  | "not_owner"
+  | "unknown_audience"
+  | "audience_mismatch"
+  | "stale_audience"
+  | "stale_invocation";
 
 const CONFIG_PREFIX = "plugins.entries.kijito.config";
 
@@ -53,6 +61,11 @@ export function decide(access: Access, ctx: TrustedCallerContext, cfg: PolicyCon
     ctx.assertMemoryAudienceCurrent?.();
   } catch {
     return deny("stale_audience", `${what} is not available: this conversation's session changed while the request was running.`);
+  }
+  try {
+    ctx.assertInvocationCurrent?.();
+  } catch {
+    return deny("stale_invocation", `${what} is not available: this tool call is no longer current (its turn ended or the plugin was reloaded).`);
   }
 
   if (access === "read") {

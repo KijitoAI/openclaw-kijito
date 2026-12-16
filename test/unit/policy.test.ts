@@ -8,9 +8,14 @@ import { createHooks } from "../../src/hooks.js";
 import { createProviderRuntime } from "../../src/memory-runtime.js";
 import { decide, type TrustedCallerContext } from "../../src/policy.js";
 import { TOOL_ACCESS, TOOL_NAMES, createTools, type ToolName } from "../../src/tools.js";
-import { TEST_KEY, captureLog, fakeFetch, json } from "./helpers.js";
+import { TEST_KEY, captureLog, fakeFetch, json, type Route } from "./helpers.js";
+import { startupReply } from "./startup-fixture.js";
 
-const ROUTES = {
+/** The catch-up as Kijito sends it; persona bot's current-state note is memory 5. */
+const catchUp = (pointer?: { id: number; content: string }) => () =>
+  json(200, { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: startupReply({ pointer }) }] } });
+
+const ROUTES: Record<string, Route> = {
   "POST /api/remember": () => json(200, { result: "Remembered [5]." }),
   "POST /api/recall": () => json(200, { result: [{ id: 5, score: 0.9, content: "private fact" }] }),
   "GET /api/memory/5": () => json(200, { result: "Memory [5] private fact" }),
@@ -18,7 +23,7 @@ const ROUTES = {
   "POST /api/memory/5/fade": () => json(200, { result: "Faded [5]." }),
   "PATCH /api/memory/5": () => json(200, { result: "Updated [5]" }),
   "POST /api/persona/pointer": () => json(200, { result: "Current-state pointer for bot is now [5]." }),
-  "POST /mcp": () => json(200, { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "catch-up" }] } }),
+  "POST /mcp": catchUp({ id: 5, content: "Now: testing the plugin." }),
 };
 
 const ARGS: Record<ToolName, Record<string, unknown>> = {
@@ -31,7 +36,7 @@ const ARGS: Record<ToolName, Record<string, unknown>> = {
   kijito_update: { id: "5", content: "Now: testing the plugin. Next: ship it." },
 };
 
-/** Requests a successful call makes: kijito_update writes the note, then designates it. */
+/** Requests a successful call makes: kijito_update reads which note is current, then edits it. */
 const REQUESTS: Partial<Record<ToolName, number>> = { kijito_update: 2 };
 
 const OWNER: TrustedCallerContext = { agentId: "main", memoryAudience: { kind: "owner-private", agentId: "main" }, senderIsOwner: true };
@@ -49,8 +54,8 @@ const STALE: TrustedCallerContext = {
   },
 };
 
-function toolsFor(caller: TrustedCallerContext, raw: Record<string, unknown> = {}) {
-  const f = fakeFetch(ROUTES);
+function toolsFor(caller: TrustedCallerContext, raw: Record<string, unknown> = {}, routes: Record<string, Route> = ROUTES) {
+  const f = fakeFetch(routes);
   const logs = captureLog();
   const cfg = parseConfig({ apiKey: TEST_KEY, ...raw }, {});
   const client = new KijitoClient({ baseUrl: "https://k.test", apiKey: TEST_KEY, fetchImpl: f.impl });
@@ -167,21 +172,98 @@ describe("every tool handler, invoked directly, enforces the policy", () => {
     expect(t.f.requests).toHaveLength(0);
   });
 
-  it("kijito_update: an audience revoked after the note is written stops before the current-state pointer is set", async () => {
-    let calls = 0;
+  /** An owner whose audience is revoked once `revoke` returns true (checked on every policy decision). */
+  function revocable() {
+    let revoked = false;
     const caller: TrustedCallerContext = {
       ...OWNER,
       assertMemoryAudienceCurrent: () => {
-        calls++;
-        if (calls > 1) throw new Error("session reset");
+        if (revoked) throw new Error("session reset");
       },
     };
-    const t = toolsFor(caller);
-    const r = await t.tools.kijito_update!.execute("id", ARGS.kijito_update);
-    // The pointer write never happens, and (as for every tool) nothing from Kijito reaches the turn.
-    expect(t.f.requests.map((q) => `${q.method} ${q.path}`)).toEqual(["PATCH /api/memory/5"]);
+    return { caller, revoke: () => (revoked = true) };
+  }
+
+  it("kijito_update: an audience revoked while the current-state note is looked up stops before any write", async () => {
+    const { caller, revoke } = revocable();
+    const t = toolsFor(caller, {}, {
+      ...ROUTES,
+      "POST /mcp": (req) => {
+        revoke();
+        return (catchUp({ id: 5, content: "Now: x." }) as Route)(req);
+      },
+    });
+    const r = await t.tools.kijito_update!.execute("id", { content: "Now: new." });
+    expect(t.f.requests.map((q) => `${q.method} ${q.path}`)).toEqual(["POST /mcp"]);
     expect(r.details).toMatchObject({ ok: false, denied: true, reason: "stale_audience" });
-    expect(r.content[0]!.text).not.toContain("Updated [5]");
+    expect(r.content[0]!.text).toMatch(/^kijito_update was not run\. /);
+  });
+
+  it("kijito_update: an audience revoked after a new note is saved stops before it is designated, and says the note was saved (NIT-3)", async () => {
+    const { caller, revoke } = revocable();
+    const t = toolsFor(caller, {}, {
+      ...ROUTES,
+      "POST /mcp": catchUp(),
+      "POST /api/remember": () => {
+        revoke();
+        return json(200, { result: "Remembered [900] (secret reply text)" });
+      },
+    });
+    const r = await t.tools.kijito_update!.execute("id", { content: "Now: x." });
+    // The pointer write never happens, and nothing Kijito said reaches the turn; only the id.
+    expect(t.f.requests.map((q) => `${q.method} ${q.path}`)).toEqual(["POST /mcp", "POST /api/remember"]);
+    expect(r.details).toEqual({ ok: false, denied: true, reason: "stale_audience", updated: true, designated: false, id: "900" });
+    expect(r.content[0]!.text).toBe(
+      "kijito_update saved the note as [900] but did not make it the current-state note; this conversation can no longer change memory.",
+    );
+    expect(JSON.stringify(r)).not.toContain("secret reply text");
+  });
+
+  it("kijito_update: an audience revoked while the note is edited says it was saved, not 'was not run' (NIT-3)", async () => {
+    const { caller, revoke } = revocable();
+    const t = toolsFor(caller, {}, {
+      ...ROUTES,
+      "PATCH /api/memory/5": () => {
+        revoke();
+        return json(200, { result: "Updated [5] (secret reply text)" });
+      },
+    });
+    const r = await t.tools.kijito_update!.execute("id", { content: "Now: x." });
+    expect(t.f.requests.map((q) => `${q.method} ${q.path}`)).toEqual(["POST /mcp", "PATCH /api/memory/5"]);
+    expect(r.details).toEqual({ ok: false, denied: true, reason: "stale_audience", updated: true, designated: true, id: "5" });
+    expect(r.content[0]!.text).toBe("kijito_update saved current-state note [5]; this conversation can no longer change memory.");
+    expect(JSON.stringify(r)).not.toContain("secret reply text");
+  });
+
+  it("a tool call the host no longer considers current is refused before any request, and between writes (NIT-11)", async () => {
+    const gone: TrustedCallerContext = {
+      ...OWNER,
+      assertInvocationCurrent: () => {
+        throw new Error("plugin reloaded");
+      },
+    };
+    for (const name of TOOL_NAMES) {
+      const { r, requests } = await run(gone, name);
+      expect(r.details).toMatchObject({ ok: false, denied: true, reason: "stale_invocation" });
+      expect(requests).toBe(0);
+    }
+    let ended = false;
+    const caller: TrustedCallerContext = {
+      ...OWNER,
+      assertInvocationCurrent: () => {
+        if (ended) throw new Error("turn ended");
+      },
+    };
+    const t = toolsFor(caller, {}, {
+      ...ROUTES,
+      "POST /mcp": (req) => {
+        ended = true;
+        return (catchUp({ id: 5, content: "Now: x." }) as Route)(req);
+      },
+    });
+    const r = await t.tools.kijito_update!.execute("id", { content: "Now: new." });
+    expect(t.f.requests.map((q) => q.path)).toEqual(["/mcp"]);
+    expect(r.details).toMatchObject({ denied: true, reason: "stale_invocation" });
   });
 
   it("denial text is plain and relayable, and names the operator setting", async () => {

@@ -209,10 +209,12 @@ try {
   const savedId = Number((initLines[2]?.match(/#(\d+)/) ?? [])[1]);
   const roundTrip = kijito.calls.filter((c) => c.path === "/api/remember" || c.path === "/api/recall");
   check(
-    "init ran one remember + one recall with the new key under the agent's persona, and the memory exists",
+    "init ran one remember (tagged kijito-setup, naming the persona) + one recall with the new key, and the memory exists",
     roundTrip.length === 2 &&
       roundTrip.every((c) => c.auth && c.body.persona === "it-agent") &&
       roundTrip[0].body.idempotent === true &&
+      JSON.stringify(roundTrip[0].body.tags) === JSON.stringify(["kijito-setup"]) &&
+      roundTrip[0].body.content.includes('(persona "it-agent")') &&
       kijito.memories.has(savedId),
     JSON.stringify(roundTrip.map((c) => [c.path, c.body])),
   );
@@ -291,7 +293,10 @@ try {
   const turnReqs = model.requests.slice(before.model);
   const firstReq = JSON.stringify(turnReqs[0] ?? {});
   check("auto-recall block reached the model on the first request", firstReq.includes("<kijito-memories>") && firstReq.includes("[memory 101]") && firstReq.includes("kijito_correct"));
-  check("session catch-up reached the model on the first request", firstReq.includes("<kijito-catch-up>") && firstReq.includes("CURRENT STATE: testing the OpenClaw plugin"));
+  check(
+    "session catch-up reached the model on the first request, and names no current-state note while there is none",
+    firstReq.includes("<kijito-catch-up>") && firstReq.includes("## Unclaimed agent account") && !firstReq.includes("Current-state note:"),
+  );
   check("kijito tools were offered to the model", ["kijito_remember", "kijito_recall", "kijito_get", "kijito_correct", "kijito_fade", "kijito_startup", "kijito_update"].every((n) => firstReq.includes(`"${n}"`)));
   check("the system prompt asks the agent to keep its current-state note current with kijito_update", firstReq.includes("keep one current-state note with the work in progress") && firstReq.includes("save it with kijito_update"));
   const toolMsg = (turnReqs[1]?.messages ?? []).find((m) => m.role === "tool");
@@ -311,46 +316,104 @@ try {
   check("default (Tool Search) turn completes", turn2.status === 0, turn2.stderr.slice(0, 400));
   check("default (Tool Search) surface names the kijito tools", req2.includes("kijito_recall") && req2.includes("kijito_correct"));
 
-  // ---- 7b. kijito_update in a real turn: the note is edited in place and designated ----------
-  const model2 = await startFakeModel({
-    toolName: "kijito_update",
-    toolArgs: { id: "101", content: "CURRENT STATE: shipping the plugin. Next: run the live check." },
-    finalText: "Noted.",
-  });
-  const c3 = readConfig();
-  c3.models = fakeModels(model2.url);
-  writeConfig(c3);
-  const beforeU = kijito.calls.length;
-  const turnU = await oc(["agent", "exec", "Note where we are.", "--json", "--config-override", JSON.stringify({ tools: { toolSearch: false } })]);
-  let outU = {};
-  try {
-    outU = JSON.parse(turnU.stdout);
-  } catch {}
+  // ---- 7b. kijito_update in real turns: it edits the current-state note and nothing else ----------
+  /** One turn whose model calls kijito_update with `toolArgs`; returns what Kijito and the model saw. */
+  async function updateTurn(toolArgs) {
+    const m = await startFakeModel({ toolName: "kijito_update", toolArgs, finalText: "Noted." });
+    const c = readConfig();
+    c.models = fakeModels(m.url);
+    writeConfig(c);
+    const from = kijito.calls.length;
+    const res = await oc(["agent", "exec", "Note where we are.", "--json", "--config-override", JSON.stringify({ tools: { toolSearch: false } })]);
+    let out = {};
+    try {
+      out = JSON.parse(res.stdout);
+    } catch {}
+    const toolMsg = JSON.stringify((m.requests[1]?.messages ?? []).find((x) => x.role === "tool") ?? "");
+    m.close();
+    const calls = kijito.calls.slice(from);
+    const writes = calls.filter((x) => x.method === "PATCH" || x.path === "/api/remember" || x.path === "/api/persona/pointer");
+    const ran = res.status === 0 && out.toolSummary?.calls === 1 && out.toolSummary?.tools?.[0] === "kijito_update";
+    return { res, out, toolMsg, calls, writes, ran };
+  }
+
+  // No current-state note yet: a new note, tagged as Kijito's setup text tags it, then designated.
+  const NOTE1 = "CURRENT STATE: shipping the plugin. Next: run the live check.";
+  const u1 = await updateTurn({ content: NOTE1 });
+  const noteId = kijito.pointers.get("it-agent");
+  check("kijito_update turn (no note yet): one successful tool call", u1.ran && u1.out.toolSummary?.failures === 0, JSON.stringify(u1.out.toolSummary) + u1.res.stderr.slice(0, 300));
   check(
-    "kijito_update turn: one successful tool call",
-    turnU.status === 0 && outU.toolSummary?.calls === 1 && outU.toolSummary?.failures === 0 && outU.toolSummary?.tools?.[0] === "kijito_update",
-    JSON.stringify(outU.toolSummary) + turnU.stderr.slice(0, 300),
+    "kijito_update read the catch-up, saved a new note tagged kijito-setup, and designated that new note",
+    // The turn's own catch-up, then the tool's look-up of the current-state note, both before the save.
+    u1.calls.filter((c) => c.path === "/mcp").length === 2 &&
+      u1.calls.findLastIndex((c) => c.path === "/mcp") < u1.calls.findIndex((c) => c.path === "/api/remember") &&
+      u1.writes.length === 2 &&
+      u1.writes[0].path === "/api/remember" &&
+      JSON.stringify(u1.writes[0].body.tags) === JSON.stringify(["kijito-setup"]) &&
+      u1.writes[0].body.content === NOTE1 &&
+      u1.writes[1].body.action === "set_pointer" &&
+      typeof noteId === "number" &&
+      u1.writes[1].body.memory_id === noteId &&
+      kijito.memories.get(noteId)?.content === NOTE1 &&
+      ![101, 102, savedId].includes(noteId),
+    JSON.stringify(u1.calls.map((c) => [c.method, c.path, c.body?.action ?? c.body?.tags])),
   );
-  const uCalls = kijito.calls.slice(beforeU).filter((c) => c.method === "PATCH" || c.path === "/api/persona/pointer");
+  check("kijito_update's result told the model the new note's id", u1.toolMsg.includes(`Current-state note: [${noteId}] (a new note)`), u1.toolMsg.slice(0, 300));
+
+  // Memory 101 is an ordinary memory: kijito_update with its id is refused before any write (HIGH-2).
+  const before101 = kijito.memories.get(101)?.content;
+  const u2 = await updateTurn({ id: "101", content: "CURRENT STATE: shipping the plugin. Next: run the live check." });
   check(
-    "kijito_update edited note 101 in place (PATCH content + persona) and made it the current-state note",
-    uCalls.length === 2 &&
-      uCalls[0].method === "PATCH" &&
-      uCalls[0].path === "/api/memory/101" &&
-      uCalls[0].auth &&
-      uCalls[0].body.persona === "it-agent" &&
-      uCalls[0].body.content === "CURRENT STATE: shipping the plugin. Next: run the live check." &&
-      uCalls[1].body.action === "set_pointer" &&
-      uCalls[1].body.memory_id === 101 &&
-      kijito.pointers.get("it-agent") === 101,
-    JSON.stringify(uCalls.map((c) => [c.method, c.path, c.body])),
+    "kijito_update with memory 101's id (not the current-state note) is refused: no write, 101 unchanged, the note still designated",
+    u2.ran &&
+      u2.writes.length === 0 &&
+      kijito.memories.get(101)?.content === before101 &&
+      kijito.pointers.get("it-agent") === noteId &&
+      u2.toolMsg.includes(`kijito_update was not run: this tool edits only your current-state note [${noteId}]; to fix another memory use kijito_correct.`),
+    JSON.stringify(u2.writes.map((c) => [c.method, c.path])) + u2.toolMsg.slice(0, 300),
   );
-  const toolMsgU = JSON.stringify((model2.requests[1]?.messages ?? []).find((m) => m.role === "tool") ?? "");
-  check("kijito_update's result told the model the note's id", toolMsgU.includes("Current-state note: [101]"), toolMsgU.slice(0, 300));
-  model2.close();
+
+  // No id: the current-state note is edited in place (PATCH), and nothing is designated again.
+  const NOTE2 = "CURRENT STATE: edited in place. Next: decline the test account.";
+  const u3 = await updateTurn({ content: NOTE2 });
+  check(
+    "kijito_update without an id edits the current-state note in place (PATCH content + persona) and designates nothing",
+    u3.ran &&
+      u3.out.toolSummary?.failures === 0 &&
+      u3.writes.length === 1 &&
+      u3.writes[0].method === "PATCH" &&
+      u3.writes[0].path === `/api/memory/${noteId}` &&
+      u3.writes[0].auth &&
+      u3.writes[0].body.persona === "it-agent" &&
+      u3.writes[0].body.content === NOTE2 &&
+      kijito.memories.get(noteId)?.content === NOTE2 &&
+      kijito.memories.size === 4,
+    JSON.stringify(u3.writes.map((c) => [c.method, c.path, c.body])),
+  );
+
+  // The next session's catch-up opens with the note, at the default budget (HIGH-1).
   const c4 = readConfig();
   c4.models = fakeModels(model.url);
   writeConfig(c4);
+  const beforeCatchUp = model.requests.length;
+  const turnC = await oc(["agent", "exec", "Where were we?", "--json", "--config-override", JSON.stringify({ tools: { toolSearch: false } })]);
+  const reqC = model.requests[beforeCatchUp];
+  const sentC = JSON.stringify(reqC ?? {});
+  const catchUp = (() => {
+    const partsText = (content) =>
+      typeof content === "string" ? content : Array.isArray(content) ? content.map((p) => (typeof p?.text === "string" ? p.text : "")).join("\n") : "";
+    const text = (reqC?.messages ?? []).map((m) => partsText(m.content)).join("\n");
+    const at = text.indexOf("<kijito-catch-up>");
+    return at < 0 ? "" : text.slice(at, text.indexOf("</kijito-catch-up>", at) + "</kijito-catch-up>".length);
+  })();
+  check(
+    "the next session's automatic catch-up opens with 'Current-state note: [id]' and the edited note, within the default 1200 characters",
+    turnC.status === 0 &&
+      catchUp.split("\n")[2] === `Current-state note: [${noteId}]` &&
+      catchUp.includes(`> ${NOTE2}`) &&
+      catchUp.length <= 1200,
+    `catch-up ${catchUp.length} chars: ${catchUp.slice(0, 400)} | ${sentC.slice(0, 200)}`,
+  );
 
   // ---- 8. fail open: Kijito down ----------------------------------------------
   kijito.close();

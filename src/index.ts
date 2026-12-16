@@ -134,6 +134,8 @@ export function register(api: OpenClawPluginApi): void {
           memoryAudience: ctx.memoryAudience,
           senderIsOwner: ctx.senderIsOwner,
           assertMemoryAudienceCurrent: ctx.assertMemoryAudienceCurrent,
+          // OpenClaw's tool-plugin docs: re-check the invocation before each effect across awaits.
+          assertInvocationCurrent: ctx.assertInvocationCurrent,
         },
         policy: cfg,
       }),

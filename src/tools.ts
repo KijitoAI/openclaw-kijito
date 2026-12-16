@@ -2,8 +2,9 @@
 // model how to behave (a directory review rule for tool text).
 
 import { KijitoClient, KijitoError, firstMemoryId } from "./client.js";
-import { formatRecallForTool, isValidId, untrustedToolText } from "./format.js";
-import { PolicyDenied, decide, recheck, type Access, type PolicyConfig, type TrustedCallerContext } from "./policy.js";
+import { formatRecallForTool, isValidId, readCurrentState, untrustedToolText } from "./format.js";
+import { PolicyDenied, decide, recheck, type Access, type DenyReason, type PolicyConfig, type TrustedCallerContext } from "./policy.js";
+import { SETUP_RECORD_TAG } from "./config.js";
 import { redact } from "./redact.js";
 
 export const TOOL_NAMES = [
@@ -59,8 +60,26 @@ const ID_SCHEMA = {
   description: "Memory id, as shown in brackets in recall results, e.g. \"1234\".",
 };
 
+/** A note kijito_update already wrote, so a later refusal must not say "was not run". */
+interface WrittenNote {
+  id?: string;
+  designated: boolean;
+}
+
+/** The audience changed after kijito_update had written its note. */
+class DeniedAfterWrite extends PolicyDenied {
+  readonly note: WrittenNote;
+  constructor(reason: DenyReason, message: string, note: WrittenNote) {
+    super(reason, message);
+    this.name = "DeniedAfterWrite";
+    this.note = note;
+  }
+}
+
 export function createTools(deps: ToolDeps): KijitoTool[] {
   const timeoutMs = deps.timeoutMs ?? 15_000;
+  /** Results of calls that already changed memory, and what they changed. */
+  const written = new WeakMap<ToolResult, WrittenNote>();
 
   const wrap =
     (name: ToolName, run: (p: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolResult>) =>
@@ -73,9 +92,16 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
       try {
         const result = await run(p, signal);
         // The audience can change while the request is in flight; re-check before returning data.
-        recheck(access, deps.caller, deps.policy);
+        try {
+          recheck(access, deps.caller, deps.policy);
+        } catch (err) {
+          const note = written.get(result);
+          if (err instanceof PolicyDenied && note) return deniedAfterWrite(name, err.reason, note);
+          throw err;
+        }
         return result;
       } catch (err) {
+        if (err instanceof DeniedAfterWrite) return deniedAfterWrite(name, err.reason, err.note);
         if (err instanceof PolicyDenied) return denied(name, err.reason, err.message);
         const message = err instanceof KijitoError ? err.message : `Unexpected error: ${redact(err)}`;
         deps.log(`kijito: ${name} failed: ${redact(message)}`);
@@ -95,6 +121,29 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
     return {
       content: [{ type: "text", text: `${name} was not run. ${message}` }],
       details: { ok: false, denied: true, reason },
+    };
+  };
+
+  /** The conversation lost write access after the note was written: say what was saved (its id only). */
+  const deniedAfterWrite = (name: ToolName, reason: string, note: WrittenNote): ToolResult => {
+    deps.log(`kijito: ${name} wrote its note, then this conversation lost write access (${reason})`);
+    const what = !note.id
+      ? `${name} saved a note`
+      : note.designated
+        ? `${name} saved current-state note [${note.id}]`
+        : `${name} saved the note as [${note.id}] but did not make it the current-state note`;
+    return {
+      content: [{ type: "text", text: `${what}; this conversation can no longer change memory.` }],
+      details: { ok: false, denied: true, reason, updated: true, designated: note.designated, ...(note.id ? { id: note.id } : {}) },
+    };
+  };
+
+  /** kijito_update refused before any write; one sentence the agent can act on. */
+  const refusedUpdate = (reason: string, sentence: string, extra: Record<string, unknown> = {}): ToolResult => {
+    deps.log(`kijito: kijito_update refused (${reason})`);
+    return {
+      content: [{ type: "text", text: `kijito_update was not run: ${sentence}` }],
+      details: { ok: false, refused: true, reason, ...extra },
     };
   };
 
@@ -227,10 +276,10 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
       name: "kijito_update",
       label: "Kijito: update current state",
       description:
-        "Updates this agent's current-state note in Kijito: one memory that says what the agent is doing now and " +
-        "what comes next, which the catch-up shows first at the start of each session. With an id, the note's text " +
-        "is replaced in place; without one, a new note is saved. Either way that note becomes the current-state " +
-        "note. Returns its id.",
+        "Updates this agent's current-state note in Kijito: the one memory that says what the agent is doing now and " +
+        "what comes next, which the catch-up shows first at the start of each session. It edits only that note: its " +
+        "text is replaced in place, or, while the agent has no current-state note, a new one is saved and becomes it. " +
+        "Any other memory's id is refused; kijito_correct changes other memories. Returns the note's id.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -242,44 +291,104 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
             maxLength: 65536,
             description: "The whole note: what is being done now and what comes next.",
           },
-          id: { ...ID_SCHEMA, description: "The current-state note's id, as the catch-up shows it. Leave out to start a new note." },
+          id: { ...ID_SCHEMA, description: "Optional: the current-state note's id, as the catch-up shows it. Any other id is refused." },
         },
       },
       execute: wrap("kijito_update", async (p, signal) => {
         const content = requireString(p, "content");
-        const id = p.id === undefined || p.id === null || p.id === "" ? undefined : requireId(p);
-        // The designation sends the id as a JSON number; refuse one it cannot carry exactly, before any write.
-        if (id && !Number.isSafeInteger(Number(id))) throw new ParamError("'id' is too large to be a memory id.");
+        const asked = p.id === undefined || p.id === null || p.id === "" ? undefined : requireId(p);
+        if (asked && !Number.isSafeInteger(Number(asked))) throw new ParamError("'id' is too large to be a memory id.");
         const client = await deps.client();
         const persona = deps.persona();
         const opts = { timeoutMs, signal };
-        const reply = id ? await client.update(id, { content, persona }, opts) : await client.remember({ content, persona }, opts);
-        const noteId = id ?? firstMemoryId(reply);
+
+        // Which memory is the current-state note comes from Kijito, read now, never from the model's argument.
+        let startupText: string;
+        try {
+          startupText = await client.startup(persona, { timeoutMs: Math.max(timeoutMs, 20_000), signal });
+        } catch (err) {
+          if (!(err instanceof KijitoError)) throw err;
+          return refusedUpdate(
+            "pointer_unreadable",
+            `your current-state note could not be looked up in Kijito (${redact(err.message)}), so nothing was changed.`,
+            { kind: err.kind, ...(err.status ? { status: err.status } : {}) },
+          );
+        }
+        const current = readCurrentState(startupText);
+        if (current.state === "unknown") {
+          return refusedUpdate(
+            "pointer_unreadable",
+            "Kijito's catch-up did not say which memory is your current-state note, so nothing was changed; try again shortly.",
+          );
+        }
+        if (asked !== undefined && (current.state !== "set" || !sameId(asked, current.id))) {
+          return current.state === "set"
+            ? refusedUpdate(
+                "not_current_state_note",
+                `this tool edits only your current-state note [${current.id}]; to fix another memory use kijito_correct.`,
+                { currentStateNote: current.id },
+              )
+            : refusedUpdate(
+                "not_current_state_note",
+                "this tool edits only your current-state note, and none is set yet (leave out the id to start one); " +
+                  "to fix another memory use kijito_correct.",
+              );
+        }
+        // The read was awaited: the audience must still allow a write before the first one.
+        recheck("write", deps.caller, deps.policy);
+
+        if (current.state === "set") {
+          // Edit in place. The designation already names this note, and a PATCH keeps it.
+          const reply = await client.update(current.id, { content, persona }, opts);
+          const result = text(
+            `${untrustedToolText("reply", reply)}\nCurrent-state note: [${current.id}]. Its text was replaced in place; ` +
+              "the catch-up shows it first in each new session.",
+            { id: current.id, created: false, designated: true },
+          );
+          written.set(result, { id: current.id, designated: true });
+          return result;
+        }
+
+        // No current-state note yet: save one (tagged as Kijito's setup text tags it) and designate it.
+        const reply = await client.remember({ content, persona, tags: [SETUP_RECORD_TAG] }, opts);
         const saved = untrustedToolText("reply", reply);
+        const noteId = /^\s*Deduplicated\b/.test(reply) ? undefined : firstMemoryId(reply);
         if (!noteId) {
-          deps.log("kijito: kijito_update saved a note but the reply named no id");
-          return {
-            content: [{ type: "text", text: `${saved}\nkijito_update saved the note, but Kijito's reply named no memory id, so it was not made the current-state note.` }],
+          // Never designate a memory this call did not create.
+          deps.log("kijito: kijito_update saved a note but the reply named no new memory id");
+          const result: ToolResult = {
+            content: [{ type: "text", text: `${saved}\nkijito_update's reply named no new memory id, so no note was made the current-state note.` }],
             details: { ok: false, updated: true, designated: false },
           };
+          written.set(result, { designated: false });
+          return result;
         }
         try {
           // The note was just written; the audience must still allow a write before the second one.
           recheck("write", deps.caller, deps.policy);
+        } catch (err) {
+          if (err instanceof PolicyDenied) throw new DeniedAfterWrite(err.reason, err.message, { id: noteId, designated: false });
+          throw err;
+        }
+        try {
           await client.setPointer(noteId, persona, opts);
         } catch (err) {
-          const why = err instanceof PolicyDenied || err instanceof KijitoError ? err.message : `Unexpected error: ${redact(err)}`;
+          const why = err instanceof KijitoError ? err.message : `Unexpected error: ${redact(err)}`;
           deps.log(`kijito: kijito_update saved [${noteId}] but did not set it as the current-state note: ${redact(why)}`);
-          return {
+          const result: ToolResult = {
             content: [{ type: "text", text: `${saved}\nkijito_update saved note [${noteId}], but it was not made the current-state note. ${redact(why)}` }],
             details: { ok: false, id: noteId, updated: true, designated: false, ...(err instanceof KijitoError ? { kind: err.kind, status: err.status } : {}) },
           };
+          written.set(result, { id: noteId, designated: false });
+          return result;
         }
-        return text(`${saved}\nCurrent-state note: [${noteId}]. The catch-up shows it first in each new session.`, {
+        const result = text(`${saved}\nCurrent-state note: [${noteId}] (a new note). The catch-up shows it first in each new session.`, {
           id: noteId,
-          created: !id,
+          created: true,
           designated: true,
         });
+        written.set(result, { id: noteId, designated: true });
+        return result;
       }),
     },
   ];
@@ -296,6 +405,11 @@ function requireString(p: Record<string, unknown>, key: string): string {
   const v = p[key];
   if (typeof v !== "string" || !v.trim()) throw new ParamError(`'${key}' must be a non-empty string.`);
   return v.trim();
+}
+
+/** Two memory ids name the same memory (digits compared as numbers, so "0124" is 124). */
+function sameId(a: string, b: string): boolean {
+  return BigInt(a) === BigInt(b);
 }
 
 function requireId(p: Record<string, unknown>): string {
