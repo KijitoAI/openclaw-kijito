@@ -277,6 +277,15 @@ describe("tool descriptions describe rather than instruct", () => {
   }
 });
 
+describe("kijito_remember's importance text matches what Kijito does now (nothing fades on its own)", () => {
+  it("says what 0.5 and 0.85 are for, and that a memory leaves recall only when faded or corrected", () => {
+    const d = tools({}).byName.kijito_remember!.description;
+    expect(d).toContain("about 0.5 is useful context, and 0.85 and above is for rules that must never be forgotten");
+    expect(d).toContain("Nothing leaves recall on its own: a memory goes only when it is faded or corrected.");
+    expect(d).not.toMatch(/fades with time/);
+  });
+});
+
 describe("manifest agreement", () => {
   const manifest = JSON.parse(fs.readFileSync(new URL("../../openclaw.plugin.json", import.meta.url), "utf8"));
   it("lists every registered tool in contracts.tools", () => {

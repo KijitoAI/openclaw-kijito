@@ -143,13 +143,24 @@ All keys live under `plugins.entries.kijito.config`.
 In a private conversation with the owner, the system prompt carries one line asking the agent to keep its
 current-state note current with `kijito_update`.
 
-The plugin calls Kijito's catch-up (`kijito_startup`) at most once per session: the first turn's catch-up, or, if
-`kijito_update` runs before it, that tool's look-up of the note, which then stands in for the catch-up. Kijito counts
-a catch-up that finds an earlier memory of the person's own as a new session, so the plugin never asks twice.
-`kijito_update` then knows the note from that one reply and from the note it saves itself. Known limits: a
-current-state note that another client designates during a session is not seen until the next session; and if the
-model calls the `kijito_startup` tool itself mid-session, Kijito can count that as a second session (to be fixed in
-Kijito).
+On its own, the plugin runs Kijito's catch-up (`kijito_startup`) once per session: the first turn's catch-up (shown
+on the next turn if it comes back after that turn's deadline), or, if `kijito_update` runs before it, that tool's
+look-up of the note, which then stands in for the catch-up. Kijito counts a catch-up that finds an earlier memory of
+the person's own as a new session, which is why the plugin does not repeat it, and the catch-up text it shows leaves
+out the guide's "Start each session: call kijito_startup" line. `kijito_update` knows the note from that one reply,
+from a note it saves itself, and from the plugin's own `kijito_correct` of the note (Kijito moves the designation to
+the correction, and so does the plugin). It does not edit a note Kijito shows as gone, as another persona's, or as
+retired (believed-false); it says so instead.
+
+Known limits, until Kijito has a read-only way to look up the note:
+
+- A second catch-up can still happen in one session, and Kijito can then count it as a second session: when the
+  model calls the `kijito_startup` tool itself; when the first catch-up failed or timed out here (it may still have
+  run on the server) and `kijito_update` runs it again; and when the plugin starts over mid-session (a gateway
+  restart or a plugin reload), because the plugin keeps each session's catch-up in memory.
+- If another client designates a different note during a session, `kijito_update` keeps editing the note this
+  session knows, so the newer note gets none of those edits; the next session's catch-up shows the newer note.
+- A tool call that carries no session id or key keeps what it learned for that one run only.
 
 Kijito also serves OpenClaw's provider-neutral memory runtime, so host features that read the memory slot (the
 Gateway's `memory.search` / `memory.get` / `memory.status`, doctor, Memory Wiki) read Kijito.
@@ -225,7 +236,8 @@ Tested with OpenClaw 2026.11.10 through 2026.12.6 (the integration suite runs on
 
 To publish a release to ClawHub, run `scripts/clawhub-publish.sh` from a fresh checkout of the release commit. It
 refuses a tree with uncommitted or untracked changes, runs `npm ci` and `npm run build` itself, and publishes with a
-pinned ClawHub CLI (0.28.0), the listing's topics and the source commit; add `--dry-run --json` to preview without
+pinned ClawHub CLI (0.28.0), the listing's topics (Agent Memory, Persistent Memory, Long Term Memory, Memory Recall,
+Semantic Search, Session Continuity, Memory) and the source commit; add `--dry-run --json` to preview without
 uploading.
 
 ## License

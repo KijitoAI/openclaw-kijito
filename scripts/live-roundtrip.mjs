@@ -172,6 +172,25 @@ try {
   const hooks2 = createHooks({ cfg: cfg2, client: async () => client, persona: () => PERSONA, log: () => {} });
   const inj2 = await hooks2.beforePromptBuild({ prompt: "Where were we?" }, { ...OWNER, sessionKey: "live-2", sessionId: "live-2" });
   const catchUp = (inj2?.prependContext ?? "").split("</kijito-catch-up>")[0];
+  // The same at the DEFAULT settings (2.5 s deadline): a late catch-up must reach the model on the next turn.
+  const cfg3 = parseConfig({ apiKey, baseUrl: BASE, startupOnSessionStart: true }, {});
+  const hooks3 = createHooks({ cfg: cfg3, client: async () => client, persona: () => PERSONA, log: () => {} });
+  const live3 = { ...OWNER, sessionKey: "live-3", sessionId: "live-3" };
+  const t3 = Date.now();
+  let inj3 = await hooks3.beforePromptBuild({ prompt: "Where were we?" }, live3);
+  const firstTurnMs = Date.now() - t3;
+  let lateTurn = false;
+  if (!(inj3?.prependContext ?? "").includes("<kijito-catch-up>")) {
+    lateTurn = true;
+    await new Promise((r) => setTimeout(r, 9000)); // the catch-up's own 8 s limit, plus margin
+    inj3 = await hooks3.beforePromptBuild({ prompt: "And now?" }, live3);
+  }
+  const catchUp3 = (inj3?.prependContext ?? "").split("</kijito-catch-up>")[0];
+  check(
+    "at the default 2.5 s deadline the note reaches the model by the session's second turn at the latest",
+    catchUp3.split("\n")[2] === `Current-state note: [${noteId}]` && catchUp3.includes("edited again without the id"),
+    `${lateTurn ? "shown on the second turn" : "shown on the first turn"}, first turn ${firstTurnMs} ms`,
+  );
   check(
     "a new session's auto catch-up opens with 'Current-state note: [id]' and the note text, within startupMaxChars",
     catchUp.split("\n")[2] === `Current-state note: [${noteId}]` && catchUp.includes("edited again without the id") && catchUp.length + 18 <= cfg2.startupMaxChars,

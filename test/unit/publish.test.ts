@@ -14,12 +14,15 @@ describe("ClawHub publish recipe", () => {
     expect(script).toMatch(/--source-commit "\$\(git rev-parse HEAD\)"/);
   });
 
-  it("names at least three plain topics, none of them blank", () => {
+  it("names herald's measured topics for 0.1.8, in order, Title Case", () => {
     const m = /^TOPICS="([^"]+)"$/m.exec(script);
     expect(m).not.toBeNull();
     const topics = m![1]!.split(",").map((t) => t.trim());
-    expect(topics.length).toBeGreaterThanOrEqual(3);
-    expect(topics.every((t) => /^[A-Za-z][A-Za-z ]{1,40}$/.test(t))).toBe(true);
+    expect(topics).toEqual(["Agent Memory", "Persistent Memory", "Long Term Memory", "Memory Recall", "Semantic Search", "Session Continuity", "Memory"]);
+    expect(topics.every((t) => /^[A-Z][a-z]+( [A-Z][a-z]+)*$/.test(t))).toBe(true);
+    expect(readme.replace(/\s+/g, " ")).toContain(
+      "Agent Memory, Persistent Memory, Long Term Memory, Memory Recall, Semantic Search, Session Continuity, Memory",
+    );
   });
 
   it("pins the ClawHub CLI instead of running whatever is latest at release time (NIT-8)", () => {

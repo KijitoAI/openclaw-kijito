@@ -10,7 +10,13 @@
 // run again later in the session.
 //
 // A session is (persona, session id or key) as the host stamps it on hooks and tools; nothing here is
-// shared across sessions or personas.
+// shared across sessions or personas. Tool calls that carry neither get a store of their own that lives
+// only as long as the tools the host built for that one run (src/tools.ts), so it cannot outlive a session.
+//
+// What this does not cover (no engine change in these PRs): the model-callable kijito_startup tool calls
+// the engine itself; a catch-up that failed or timed out on this side may already have run on the server,
+// and kijito_update then runs it again; and this store lives as long as the plugin process, so a gateway
+// restart or plugin reload in the middle of a session starts over.
 
 import { readCurrentState, type CurrentState } from "./format.js";
 
@@ -21,6 +27,8 @@ interface SessionEntry {
   startup?: Promise<StartupOutcome>;
   /** The current-state note as this session knows it: from its startup reply, then from kijito_update. */
   current?: CurrentState;
+  /** A note kijito_update saved in this session whose designation failed: retried before saving another. */
+  undesignated?: string;
   /** kijito_update calls of this session, one at a time (two at once could each save a first note). */
   queue: Promise<unknown>;
 }
@@ -81,7 +89,31 @@ export class SessionStartups {
 
   /** kijito_update created and designated note `id` in this session. */
   designated(key: string, id: string): void {
-    this.entry(key).current = { state: "set", id, section: "", rest: "" };
+    const e = this.entry(key);
+    e.current = { state: "set", id, section: "", rest: "" };
+    e.undesignated = undefined;
+  }
+
+  /** A note kijito_update saved in this session but could not designate (undefined clears it). */
+  undesignated(key: string): string | undefined {
+    return this.entries.get(key)?.undesignated;
+  }
+
+  setUndesignated(key: string, id: string | undefined): void {
+    this.entry(key).undesignated = id;
+  }
+
+  /**
+   * kijito_correct retired memory `oldId` and saved its correction `newId`. When `oldId` is this
+   * session's current-state note, Kijito moves the designation to the correction (engine
+   * pointers.follow_correction), and so does this session. A correction whose id is unknown leaves the
+   * session not knowing its note: kijito_update then refuses rather than edit the retired one.
+   */
+  corrected(key: string, oldId: string, newId: string | undefined): void {
+    const e = this.entries.get(key);
+    const current = e?.current;
+    if (!e || current?.state !== "set" || BigInt(current.id) !== BigInt(oldId)) return;
+    e.current = newId ? { state: "set", id: newId, section: "", rest: "" } : { state: "unknown" };
   }
 
   /** Runs `task` after every earlier task of this session has finished. */

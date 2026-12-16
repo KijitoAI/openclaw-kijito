@@ -83,7 +83,9 @@ class DeniedAfterWrite extends PolicyDenied {
 
 export function createTools(deps: ToolDeps): KijitoTool[] {
   const timeoutMs = deps.timeoutMs ?? 15_000;
-  const sessions = deps.sessions ?? new SessionStartups();
+  // A call with no session id or key gets a store of its own, living only as long as these tools (the one
+  // run the host built them for), so what it learned cannot outlive a session or reach another one.
+  const sessions = deps.session === undefined ? new SessionStartups() : (deps.sessions ?? new SessionStartups());
   /** Results of calls that already changed memory, and what they changed. */
   const written = new WeakMap<ToolResult, WrittenNote>();
 
@@ -166,7 +168,8 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
         "Saves one memory to Kijito, this agent's durable memory, and returns its id. " +
         "A memory holds one atomic idea (a decision, a fact, a preference, or where work stopped) " +
         "and can be recalled by meaning in later sessions, after a reset. " +
-        "Importance runs from 0 to 1: about 0.5 is ordinary useful context; 0.85 and above never fades with time.",
+        "Importance runs from 0 to 1: about 0.5 is useful context, and 0.85 and above is for rules that must never be " +
+        "forgotten. Nothing leaves recall on its own: a memory goes only when it is faded or corrected.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -247,8 +250,12 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
       execute: wrap("kijito_correct", async (p, signal) => {
         const id = requireId(p);
         const content = requireString(p, "content");
-        const result = await (await deps.client()).correct(id, { content, persona: deps.persona() }, { timeoutMs, signal });
-        return text(untrustedToolText("reply", result), { corrected: id, id: firstMemoryId(result.replace(`[${id}]`, "")) });
+        const persona = deps.persona();
+        const result = await (await deps.client()).correct(id, { content, persona }, { timeoutMs, signal });
+        const newId = firstMemoryId(result.replace(`[${id}]`, ""));
+        // Correcting the current-state note moves Kijito's designation to the correction; this session follows.
+        sessions.corrected(SessionStartups.key(persona, deps.session), id, newId);
+        return text(untrustedToolText("reply", result), { corrected: id, id: newId });
       }),
     },
     {
@@ -342,6 +349,19 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
         "this session's Kijito catch-up did not say which memory is your current-state note, so nothing was changed.",
       );
     }
+    if (current.state === "set" && current.notEditable) {
+      // Never edit a retired record, another persona's memory, or a memory that is gone.
+      const why = {
+        missing: "no longer in your Kijito account",
+        not_yours: "another persona's memory",
+        retired: "retired as believed-false (kept for the record)",
+      }[current.notEditable];
+      return refusedUpdate(
+        "note_not_editable",
+        `your current-state note [${current.id}] is ${why}, so it cannot be edited and nothing was changed.`,
+        { currentStateNote: current.id },
+      );
+    }
     if (asked !== undefined && (current.state !== "set" || !sameId(asked, current.id))) {
       return current.state === "set"
         ? refusedUpdate(
@@ -370,19 +390,36 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
       return result;
     }
 
-    // No current-state note yet: save one (tagged as Kijito's setup text tags it) and designate it.
-    const reply = await client.remember({ content, persona, tags: [SETUP_RECORD_TAG] }, opts);
-    const saved = untrustedToolText("reply", reply);
-    const noteId = /^\s*Deduplicated\b/.test(reply) ? undefined : firstMemoryId(reply);
-    if (!noteId) {
-      // Never designate a memory this call did not create.
-      deps.log("kijito: kijito_update saved a note but the reply named no new memory id");
-      const result: ToolResult = {
-        content: [{ type: "text", text: `${saved}\nkijito_update's reply named no new memory id, so no note was made the current-state note.` }],
-        details: { ok: false, updated: true, designated: false },
-      };
-      written.set(result, { designated: false });
-      return result;
+    // No current-state note yet. A note this tool saved earlier in the session but could not designate is
+    // reused (its text replaced), so a failed designation never leaves a second note; otherwise save one,
+    // tagged as Kijito's setup text tags it, and designate it.
+    const pending = sessions.undesignated(key);
+    let noteId: string | undefined;
+    let saved: string;
+    if (pending) {
+      try {
+        saved = untrustedToolText("reply", await client.update(pending, { content, persona }, opts));
+      } catch (err) {
+        // That note is gone: the next call saves a new one.
+        if (err instanceof KijitoError && (err.status === 404 || err.status === 410)) sessions.setUndesignated(key, undefined);
+        throw err;
+      }
+      noteId = pending;
+    } else {
+      const reply = await client.remember({ content, persona, tags: [SETUP_RECORD_TAG] }, opts);
+      saved = untrustedToolText("reply", reply);
+      noteId = /^\s*Deduplicated\b/.test(reply) ? undefined : firstMemoryId(reply);
+      if (!noteId) {
+        // Never designate a memory this call did not create.
+        deps.log("kijito: kijito_update saved a note but the reply named no new memory id");
+        const result: ToolResult = {
+          content: [{ type: "text", text: `${saved}\nkijito_update's reply named no new memory id, so no note was made the current-state note.` }],
+          details: { ok: false, updated: true, designated: false },
+        };
+        written.set(result, { designated: false });
+        return result;
+      }
+      sessions.setUndesignated(key, noteId); // until the designation below succeeds
     }
     try {
       // The note was just written; the audience must still allow a write before the second one.
@@ -407,7 +444,7 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
     sessions.designated(key, noteId);
     const result = text(`${saved}\nCurrent-state note: [${noteId}] (a new note). The catch-up shows it first in each new session.`, {
       id: noteId,
-      created: true,
+      created: !pending,
       designated: true,
     });
     written.set(result, { id: noteId, designated: true });

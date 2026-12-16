@@ -150,6 +150,21 @@ const NEXT_SECTION = /^## /m;
 /** Engine prose in the pointer section that says nothing about the note itself: the fence
  *  convention (this block carries its own untrusted label) and how the pointer was designated. */
 const SECTION_PROSE = [/^Blocks fenced with UNTRUSTED-DATA /, /^_The memory you designated as your current-state pointer/];
+/**
+ * The engine's pointer renders for a note that cannot be edited (server/tools/startup.py
+ * _render_pointer_section, core/pointers.py startup_mismatch_notice): gone from the account, another
+ * persona's, or retired as believed-false with no live correction of this persona's.
+ */
+const NOT_EDITABLE: { re: RegExp; why: NotEditable }[] = [
+  { re: /^The designated memory \[\d{1,19}\] is no longer in this account/m, why: "missing" },
+  { re: /^The memory designated as your current-state pointer \(\[\d{1,19}\]\) does not belong to this persona/m, why: "not_yours" },
+  { re: /^⚠ RETIRED \(believed-false/m, why: "retired" },
+];
+/** The guide's "start each session with kijito_startup" line: the plugin has just run it, and a second
+ *  call in the session would count as a second session in Kijito. */
+const START_EACH_SESSION_LINE = /^\*\*Start each session:\*\* call `kijito_startup`/;
+
+export type NotEditable = "missing" | "not_yours" | "retired";
 
 /** The reply with every fenced span blanked (newlines kept), so offsets and lines still line up. */
 function maskFenced(text: string): string {
@@ -160,8 +175,11 @@ function maskFenced(text: string): string {
 }
 
 export type CurrentState =
-  /** The persona has a current-state note: its id, its section, and the reply without that section. */
-  | { state: "set"; id: string; section: string; rest: string }
+  /**
+   * The persona has a current-state note: its id, its section, and the reply without that section.
+   * `notEditable` says why the note must not be edited (the engine shows no live note of this persona's).
+   */
+  | { state: "set"; id: string; section: string; rest: string; notEditable?: NotEditable }
   /** The reply says the persona has no current-state note. */
   | { state: "none" }
   /** The reply says neither (memory content withheld, an older server, a partial reply). */
@@ -176,11 +194,13 @@ export function readCurrentState(text: string): CurrentState {
     const bodyStart = start + head[0].length;
     const next = NEXT_SECTION.exec(masked.slice(bodyStart));
     const end = next ? bodyStart + next.index : text.length;
+    const notEditable = NOT_EDITABLE.find((n) => n.re.test(masked.slice(start, end)))?.why;
     return {
       state: "set",
       id: String(head[1]),
       section: compactSection(text.slice(start, end), masked.slice(start, end)),
       rest: `${text.slice(0, start).trimEnd()}\n\n${text.slice(end).trimStart()}`.trim(),
+      ...(notEditable ? { notEditable } : {}),
     };
   }
   return NO_POINTER_LINE.test(masked) ? { state: "none" } : { state: "unknown" };
@@ -194,6 +214,15 @@ function compactSection(section: string, masked: string): string {
   return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
+/** The text without the server's own lines (outside fences) that match one of `patterns`. */
+function dropServerLines(text: string, patterns: RegExp[]): string {
+  const masked = maskFenced(text).split("\n");
+  return text
+    .split("\n")
+    .filter((_, i) => !patterns.some((re) => re.test((masked[i] ?? "").trim())))
+    .join("\n");
+}
+
 function clipBlock(text: string, max: number): string {
   if (text.length <= max) return text;
   return max < 2 ? "" : `${text.slice(0, max - 1).trimEnd()}…`;
@@ -205,7 +234,7 @@ function clipBlock(text: string, max: number): string {
  * section (trimmed to fit), and the rest of the reply fills what budget remains.
  */
 export function buildStartupBlock(text: string, budget: number): string | undefined {
-  const trimmed = text.trim();
+  const trimmed = dropServerLines(text, [START_EACH_SESSION_LINE]).trim();
   if (!trimmed) return undefined;
   const open = "<kijito-catch-up>";
   const close = "</kijito-catch-up>";

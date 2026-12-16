@@ -89,8 +89,20 @@ export function createHooks(deps: HookDeps) {
     }
   };
 
-  /** Startup outcome: the text, or the reason it is missing. Never rejects. */
-  type StartupOutcome = { text?: string; error?: string };
+  /** Startup outcome: the text, or the reason it is missing, or (for one turn) that it is not back yet. */
+  type StartupOutcome = { text?: string; error?: string; late?: boolean };
+  /**
+   * Catch-ups started by a session's first authorized turn and not shown yet because they came back
+   * after that turn's deadline: shown on the session's next turn instead (one startup, never a second).
+   */
+  const lateCatchUps = new Map<string, Promise<StartupOutcome>>();
+  const keepLate = (key: string, p: Promise<StartupOutcome>) => {
+    lateCatchUps.set(key, p);
+    if (lateCatchUps.size > MAX_TRACKED_SESSIONS) {
+      const oldest = lateCatchUps.keys().next().value;
+      if (oldest !== undefined) lateCatchUps.delete(oldest);
+    }
+  };
   // Fetched on a session's first authorized turn, in parallel with recall (never before the turn's
   // audience is known, so no private memory is read for an unauthorized caller). It is the session's
   // one kijito_startup: kijito_update reads the current-state note from it instead of calling again.
@@ -182,13 +194,17 @@ export function createHooks(deps: HookDeps) {
     const session = sessionMark(ctx);
     const deadline = cfg.recallTimeoutMs;
 
-    let startupP: Promise<StartupOutcome> | undefined;
     const key = session ? SessionStartups.key(persona, session) : undefined;
-    if (cfg.startupOnSessionStart && key && !startedSessions.has(key)) {
+    // A catch-up that missed an earlier turn's deadline is waited for (and shown) on this one.
+    let startupP: Promise<StartupOutcome> | undefined = key ? lateCatchUps.get(key) : undefined;
+    if (!startupP && cfg.startupOnSessionStart && key && !startedSessions.has(key)) {
       remember(startedSessions, key);
       // kijito_update may already have run this session's startup (before its first authorized turn):
       // then there is no second call, and no catch-up block.
-      if (!sessions.started(key)) startupP = fetchStartup(client, persona, key);
+      if (!sessions.started(key)) {
+        startupP = fetchStartup(client, persona, key);
+        keepLate(key, startupP);
+      }
     }
 
     const query = cfg.autoRecall ? pickQuery(event) : undefined;
@@ -200,14 +216,20 @@ export function createHooks(deps: HookDeps) {
       : undefined;
 
     const [startup, recall] = await Promise.all([
-      startupP ? withDeadline(startupP, deadline, { error: `catch-up not ready within ${deadline} ms` }) : undefined,
+      startupP ? withDeadline<StartupOutcome>(startupP, deadline, { late: true }) : undefined,
       recallP,
     ]);
+    // Back (shown below, or failed): never again in this session. Late: kept for the next turn.
+    if (key && startup && !startup.late) lateCatchUps.delete(key);
     const startupText = startup?.text;
     const items = recall?.items;
 
     // One log line per turn, whatever failed.
-    const failures = [recall?.error && `recall: ${recall.error}`, startup?.error && `catch-up: ${startup.error}`].filter(Boolean);
+    const failures = [
+      recall?.error && `recall: ${recall.error}`,
+      startup?.error && `catch-up: ${startup.error}`,
+      startup?.late && `catch-up: not ready within ${deadline} ms (shown on the next turn)`,
+    ].filter(Boolean);
     if (failures.length) deps.log(`kijito: auto-recall skipped for this turn (${failures.join("; ")})`);
 
     const blocks: string[] = [];

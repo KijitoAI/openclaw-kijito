@@ -11,6 +11,10 @@ const TEXTS = JSON.parse(fs.readFileSync(new URL("../fixtures/kijito-startup.jso
   fencePreamble: string;
   pointerDesignated: string;
   noPointerNudge: string;
+  pointerMissing: string;
+  pointerMismatch: string;
+  retiredBelievedFalse: string;
+  retiredFaded: string;
 };
 
 export const ACCOUNT_NOTICE = TEXTS.accountNotice;
@@ -31,8 +35,8 @@ export function fence(body: string, opts: { id?: string | number; source: string
 
 export interface StartupOptions {
   persona?: string;
-  /** The designated current-state note, if any. */
-  pointer?: { id: string | number; content: string };
+  /** The designated current-state note, if any; `render` is the engine's state for it (default: live). */
+  pointer?: { id: string | number; content: string; render?: "missing" | "not_yours" | "retired" | "faded" };
   /** Leave out the account notice (a claimed account). */
   claimed?: boolean;
   /** Fenced recall bodies to include after the session section. */
@@ -56,16 +60,25 @@ export function startupReply(opts: StartupOptions = {}): string {
     return sections.join("\n\n");
   }
   if (opts.pointer) {
-    const { id, content } = opts.pointer;
-    sections.push(
-      [
-        `## Your current state (pointer [${id}])\n`,
-        `${PREAMBLE}\n`,
-        `${DESIGNATED}\n`,
-        `[${id}] imp=0.50 (2026-12-15T10:00:00+00:00)`,
-        fence(content, { id, source: `persona:${persona}` }),
-      ].join("\n"),
-    );
+    const { id, content, render } = opts.pointer;
+    const head = `## Your current state (pointer [${id}])\n`;
+    const nudgeBase = TEXTS.noPointerNudge.replaceAll("{persona}", persona).split(" None of your live memories")[0]!;
+    if (render === "missing") {
+      sections.push(head + TEXTS.pointerMissing.replaceAll("{id}", String(id)).replaceAll("{persona}", persona));
+    } else if (render === "not_yours") {
+      sections.push(head + TEXTS.pointerMismatch.replaceAll("{id}", String(id)) + "\n" + nudgeBase);
+    } else {
+      sections.push(
+        [
+          head,
+          `${PREAMBLE}\n`,
+          `${DESIGNATED}\n`,
+          `[${id}] imp=0.50 (2026-12-15T10:00:00+00:00)`,
+          ...(render === "retired" ? [TEXTS.retiredBelievedFalse] : render === "faded" ? [TEXTS.retiredFaded] : []),
+          fence(content, { id, source: `persona:${persona}` }),
+        ].join("\n"),
+      );
+    }
   }
   const nudge = opts.pointer ? "" : `\n${TEXTS.noPointerNudge.replaceAll("{persona}", persona)}`;
   sections.push(
