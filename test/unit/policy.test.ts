@@ -16,6 +16,8 @@ const ROUTES = {
   "GET /api/memory/5": () => json(200, { result: "Memory [5] private fact" }),
   "POST /api/memory/5/correct": () => json(200, { result: "Correction [6] replaces [5]" }),
   "POST /api/memory/5/fade": () => json(200, { result: "Faded [5]." }),
+  "PATCH /api/memory/5": () => json(200, { result: "Updated [5]" }),
+  "POST /api/persona/pointer": () => json(200, { result: "Current-state pointer for bot is now [5]." }),
   "POST /mcp": () => json(200, { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "catch-up" }] } }),
 };
 
@@ -26,7 +28,11 @@ const ARGS: Record<ToolName, Record<string, unknown>> = {
   kijito_correct: { id: "5", content: "fixed" },
   kijito_fade: { id: "5" },
   kijito_startup: {},
+  kijito_update: { id: "5", content: "Now: testing the plugin. Next: ship it." },
 };
+
+/** Requests a successful call makes: kijito_update writes the note, then designates it. */
+const REQUESTS: Partial<Record<ToolName, number>> = { kijito_update: 2 };
 
 const OWNER: TrustedCallerContext = { agentId: "main", memoryAudience: { kind: "owner-private", agentId: "main" }, senderIsOwner: true };
 const GROUP: TrustedCallerContext = { agentId: "main", memoryAudience: { kind: "conversation", agentId: "main" }, senderIsOwner: false };
@@ -62,16 +68,16 @@ describe("every tool handler, invoked directly, enforces the policy", () => {
   const READS = TOOL_NAMES.filter((n) => TOOL_ACCESS[n] === "read");
   const WRITES = TOOL_NAMES.filter((n) => TOOL_ACCESS[n] === "write");
 
-  it("classifies the six tools", () => {
+  it("classifies the seven tools", () => {
     expect(READS.sort()).toEqual(["kijito_get", "kijito_recall", "kijito_startup"]);
-    expect(WRITES.sort()).toEqual(["kijito_correct", "kijito_fade", "kijito_remember"]);
+    expect(WRITES.sort()).toEqual(["kijito_correct", "kijito_fade", "kijito_remember", "kijito_update"]);
   });
 
   for (const name of TOOL_NAMES) {
     it(`${name}: owner in a private conversation → runs`, async () => {
       const { r, requests } = await run(OWNER, name);
       expect(r.details.ok).toBe(true);
-      expect(requests).toBe(1);
+      expect(requests).toBe(REQUESTS[name] ?? 1);
     });
 
     for (const [label, caller] of [
@@ -140,6 +146,42 @@ describe("every tool handler, invoked directly, enforces the policy", () => {
     const { r, text } = await run(caller, "kijito_recall");
     expect(r.details).toMatchObject({ denied: true, reason: "stale_audience" });
     expect(text).not.toContain("private fact");
+  });
+
+  it("kijito_update from a shared conversation is refused exactly as kijito_remember is (MCP07 guard)", async () => {
+    for (const caller of [GROUP, GROUP_OWNER_SENDER, NON_OWNER_DM, UNKNOWN, CONTRADICTORY]) {
+      for (const raw of [{}, { recallInSharedConversations: true }]) {
+        const remember = await run(caller, "kijito_remember", raw);
+        const update = await run(caller, "kijito_update", raw);
+        expect(update.r.details).toEqual(remember.r.details);
+        expect(update.text.replace("kijito_update", "TOOL")).toBe(remember.text.replace("kijito_remember", "TOOL"));
+        expect(update.requests).toBe(0);
+      }
+    }
+  });
+
+  it("kijito_update without an id (a new note) is refused in a group before any request", async () => {
+    const t = toolsFor(GROUP);
+    const r = await t.tools.kijito_update!.execute("id", { content: "Now: x." });
+    expect(r.details).toMatchObject({ denied: true, reason: "shared_conversation" });
+    expect(t.f.requests).toHaveLength(0);
+  });
+
+  it("kijito_update: an audience revoked after the note is written stops before the current-state pointer is set", async () => {
+    let calls = 0;
+    const caller: TrustedCallerContext = {
+      ...OWNER,
+      assertMemoryAudienceCurrent: () => {
+        calls++;
+        if (calls > 1) throw new Error("session reset");
+      },
+    };
+    const t = toolsFor(caller);
+    const r = await t.tools.kijito_update!.execute("id", ARGS.kijito_update);
+    // The pointer write never happens, and (as for every tool) nothing from Kijito reaches the turn.
+    expect(t.f.requests.map((q) => `${q.method} ${q.path}`)).toEqual(["PATCH /api/memory/5"]);
+    expect(r.details).toMatchObject({ ok: false, denied: true, reason: "stale_audience" });
+    expect(r.content[0]!.text).not.toContain("Updated [5]");
   });
 
   it("denial text is plain and relayable, and names the operator setting", async () => {

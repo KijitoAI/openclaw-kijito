@@ -23,6 +23,8 @@ function listen(server) {
 /** Fake Kijito. Issues one key on sign-up and checks it on every authenticated call. */
 export async function startFakeKijito({ key, claimUrl }) {
   const calls = [];
+  /** persona -> designated current-state memory id (POST /api/persona/pointer set_pointer). */
+  const pointers = new Map();
   const memories = new Map([
     [101, { id: 101, score: 0.83, content: "The deploy script needs NODE_ENV=production or the build skips minification.", owner: "it-agent" }],
     [102, { id: 102, score: 0.55, content: "Integration-test persona prefers short answers.", owner: "it-agent" }],
@@ -41,9 +43,21 @@ export async function startFakeKijito({ key, claimUrl }) {
     if (url.pathname === "/api/auth/me") return send(res, 200, { user: { id: "it" } });
     if (url.pathname === "/api/recall") return send(res, 200, { result: [...memories.values()], count: memories.size });
     if (url.pathname === "/api/remember") {
+      // Like Kijito: with idempotent, an exact repeat under the same persona returns the memory already saved.
+      const twin = body.idempotent ? [...memories.values()].find((m) => m.content === body.content && m.owner === body.persona) : undefined;
+      if (twin) {
+        return send(res, 200, { result: `Deduplicated — NO new memory was created. Returned id [${twin.id}] is an EXISTING memory (reinforced, not rewritten).` });
+      }
       const id = nextId++;
       memories.set(id, { id, score: 0.5, content: body.content, owner: body.persona });
       return send(res, 200, { result: `Remembered [${id}] for ${body.persona}.` });
+    }
+    if (req.method === "POST" && url.pathname === "/api/persona/pointer") {
+      const mem = memories.get(Number(body.memory_id));
+      if (body.action !== "set_pointer" || !mem) return send(res, 404, { error: "not found", code: "not_found" });
+      if (mem.owner !== body.persona) return send(res, 403, { error: "not yours", code: "permission_denied" });
+      pointers.set(body.persona, mem.id);
+      return send(res, 200, { result: `Current-state pointer for ${body.persona} is now [${mem.id}].` });
     }
     if (url.pathname === "/mcp") {
       return send(res, 200, { jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "IDENTITY: it-agent. CURRENT STATE: testing the OpenClaw plugin." }] } });
@@ -51,12 +65,18 @@ export async function startFakeKijito({ key, claimUrl }) {
     const m = /^\/api\/memory\/(\d+)$/.exec(url.pathname);
     if (m) {
       const mem = memories.get(Number(m[1]));
-      return mem ? send(res, 200, { result: `[${mem.id}] ${mem.content}` }) : send(res, 404, { error: "not found", code: "not_found" });
+      if (!mem) return send(res, 404, { error: "not found", code: "not_found" });
+      if (req.method === "PATCH") {
+        if (mem.owner !== body.persona) return send(res, 403, { error: "not yours", code: "permission_denied" });
+        mem.content = body.content;
+        return send(res, 200, { result: `Updated [${mem.id}]` });
+      }
+      return send(res, 200, { result: `[${mem.id}] ${mem.content}` });
     }
     return send(res, 404, { error: "unknown route", code: "not_found" });
   });
   const port = await listen(server);
-  return { url: `http://127.0.0.1:${port}`, calls, close: () => server.close() };
+  return { url: `http://127.0.0.1:${port}`, calls, memories, pointers, close: () => server.close() };
 }
 
 /**

@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 // Real-OpenClaw integration test. Installs the packed plugin into an isolated
 // OpenClaw home (nothing touches ~/.openclaw), runs `openclaw kijito init` against
-// a local fake Kijito, then runs real agent turns against a scripted local model.
+// a local fake Kijito, then runs real agent turns against a scripted local model (including a
+// turn with no key configured, and a kijito_update turn).
 //
 // Requires: `npm run build` first, and OpenClaw installed at
 // .openclaw-test/oc/node_modules/openclaw (see README "Development").
 
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { startFakeKijito, startFakeModel } from "./fakes.mjs";
@@ -79,6 +81,45 @@ function lastJson(text) {
   }
 }
 
+function freePort() {
+  return new Promise((resolve) => {
+    const s = net.createServer();
+    s.listen(0, "127.0.0.1", () => {
+      const port = s.address().port;
+      s.close(() => resolve(port));
+    });
+  });
+}
+
+async function waitForPort(port, ms) {
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    const up = await new Promise((r) => {
+      const s = net.connect(port, "127.0.0.1", () => {
+        s.end();
+        r(true);
+      });
+      s.on("error", () => r(false));
+    });
+    if (up) return true;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return false;
+}
+
+function fakeModels(baseUrl) {
+  return {
+    providers: {
+      fake: {
+        baseUrl,
+        api: "openai-completions",
+        apiKey: "not-a-real-key",
+        models: [{ id: "fake-model", name: "Fake", reasoning: false, input: ["text"], contextWindow: 128000, maxTokens: 4096 }],
+      },
+    },
+  };
+}
+
 function readConfig() {
   return JSON.parse(fs.readFileSync(configPath, "utf8"));
 }
@@ -92,6 +133,8 @@ const tgz = path.join(runDir, pack.stdout.trim().split("\n").pop());
 check("npm pack produced a tarball", pack.status === 0 && fs.existsSync(tgz), pack.stderr);
 
 const kijito = await startFakeKijito({ key: FAKE_KEY, claimUrl: FAKE_CLAIM });
+let gateway;
+let gatewayLog = "";
 const model = await startFakeModel({ toolName: "kijito_recall", toolArgs: { query: "deploy" }, finalText: "Done: found the deploy note." });
 
 try {
@@ -105,14 +148,73 @@ try {
   const preJson = lastJson(pre.stdout);
   check("status before init: no key, exit 1", pre.status === 1 && preJson.key === "missing", pre.stdout + pre.stderr);
 
+  // ---- 2b. no key: the person sees that memory is off, once per session; the model never sees it ----
+  // Turns go through a foreground Gateway on loopback (the path the TUI, Control UI and channels use).
+  const gwPort = await freePort();
+  const nk = readConfig();
+  nk.models = fakeModels(model.url);
+  nk.agents = { ...(nk.agents ?? {}), defaults: { ...(nk.agents?.defaults ?? {}), model: { primary: "fake/fake-model" } } };
+  nk.tools = { ...(nk.tools ?? {}), toolSearch: false };
+  nk.gateway = { mode: "local", port: gwPort, bind: "loopback", auth: { mode: "none" } };
+  writeConfig(nk);
+  const beforeNk = { model: model.requests.length, kijito: kijito.calls.length };
+  gateway = spawn(ocBin, ["gateway", "--port", String(gwPort), "--bind", "loopback", "--auth", "none", "--allow-unconfigured"], { cwd: workDir, env });
+  gateway.stdout.on("data", (d) => (gatewayLog += d));
+  gateway.stderr.on("data", (d) => (gatewayLog += d));
+  const gwUp = await waitForPort(gwPort, 60_000);
+  check("no key: a local Gateway started", gwUp, gatewayLog.slice(-500));
+  const nk1 = await oc(["agent", "--session-key", "agent:main:no-key", "--message", "Hello?", "--json"]);
+  const nk2 = await oc(["agent", "--session-key", "agent:main:no-key", "--message", "Hello again?", "--json"]);
+  gateway.kill("SIGTERM");
+  gateway = undefined;
+  check("no key: two turns in one Gateway session complete", nk1.status === 0 && nk2.status === 0, (nk1.stderr + nk2.stderr).slice(0, 500));
+  const exp = await oc(["sessions", "export-trajectory", "--session-key", "agent:main:no-key", "--output", "no-key", "--workspace", workDir, "--json"]);
+  let noticeRows = [];
+  try {
+    const branch = JSON.parse(fs.readFileSync(path.join(workDir, ".openclaw", "trajectory-exports", "no-key", "session-branch.json"), "utf8"));
+    noticeRows = (branch.entries ?? []).filter((e) => JSON.stringify(e.message?.content ?? "").includes("Kijito memory is off"));
+  } catch {}
+  check(
+    "no key: the session shows 'Kijito memory is off: run `openclaw kijito init`' once (a session notice, not a model reply)",
+    noticeRows.length === 1 &&
+      noticeRows[0].message.role === "assistant" &&
+      noticeRows[0].message.model === "delivery-mirror" &&
+      JSON.stringify(noticeRows[0].message.content).includes("run `openclaw kijito init` to turn it on"),
+    `export exit ${exp.status}; rows ${JSON.stringify(noticeRows).slice(0, 400)}`,
+  );
+  const nkReqs = model.requests.slice(beforeNk.model).map((r) => JSON.stringify(r));
+  check("no key: the model never saw the notice", nkReqs.length > 0 && nkReqs.every((r) => !r.includes("Kijito memory is off")));
+  check("no key: nothing was sent to Kijito", kijito.calls.length === beforeNk.kijito);
+  const afterNk = readConfig();
+  delete afterNk.tools.toolSearch;
+  if (Object.keys(afterNk.tools).length === 0) delete afterNk.tools;
+  // The gateway block stays: removing it makes OpenClaw report a config anomaly on the next command.
+  writeConfig(afterNk);
+
   // ---- 3. init: fresh sign-up ----------------------------------------------
   const init = await oc(["kijito", "init", "--base-url", kijito.url, "--name", "IT Agent"]);
   const initLines = init.stdout.split("\n").filter((l) => l.trim());
   check("init exits 0", init.status === 0, init.stdout + init.stderr);
   check(
-    "init prints only the claim URL and one sentence",
-    initLines.length === 2 && initLines[0] === FAKE_CLAIM && /claim/.test(initLines[1]) && /30 days/.test(initLines[1]),
+    "init prints the claim URL, one sentence (the account is kept), the saved memory id, the next step and the import guide",
+    initLines.length === 5 &&
+      initLines[0] === FAKE_CLAIM &&
+      /kept, claimed or not/.test(initLines[1]) &&
+      !/delet/i.test(initLines[1]) &&
+      /^Saved memory #\d+\. Your next session will recall it\.$/.test(initLines[2]) &&
+      initLines[3] === "Next: start a new session (/new) and ask your agent what it remembers." &&
+      initLines[4].includes("https://kijito.ai/docs/import"),
     JSON.stringify(initLines),
+  );
+  const savedId = Number((initLines[2]?.match(/#(\d+)/) ?? [])[1]);
+  const roundTrip = kijito.calls.filter((c) => c.path === "/api/remember" || c.path === "/api/recall");
+  check(
+    "init ran one remember + one recall with the new key under the agent's persona, and the memory exists",
+    roundTrip.length === 2 &&
+      roundTrip.every((c) => c.auth && c.body.persona === "it-agent") &&
+      roundTrip[0].body.idempotent === true &&
+      kijito.memories.has(savedId),
+    JSON.stringify(roundTrip.map((c) => [c.path, c.body])),
   );
   check("init stderr is quiet", init.stderr === "", init.stderr);
   const signups = kijito.calls.filter((c) => c.path === "/api/agent-signup");
@@ -134,6 +236,13 @@ try {
   // ---- 4. init again: existing key is verified, no second sign-up ----------
   const again = await oc(["kijito", "init"]);
   check("init with a key verifies it", again.status === 0 && /connected/.test(again.stdout), again.stdout + again.stderr);
+  check(
+    "init with a key ends with the same payoff and reuses the saved memory",
+    again.stdout.includes(`Memory #${savedId} is saved (from an earlier run). Your next session will recall it.`) &&
+      again.stdout.includes("Next: start a new session (/new)") &&
+      kijito.memories.size === 3,
+    again.stdout,
+  );
   check("no second sign-up", kijito.calls.filter((c) => c.path === "/api/agent-signup").length === 1);
   check("verification used the stored key", kijito.calls.some((c) => c.path === "/api/auth/me" && c.auth));
 
@@ -148,7 +257,7 @@ try {
     plugin = JSON.parse(insp.stdout).plugin ?? {};
   } catch {}
   check("runtime: loaded, memory slot selected", plugin.status === "loaded" && plugin.memorySlotSelected === true && plugin.kind === "memory");
-  check("runtime: six tools registered", JSON.stringify([...(plugin.toolNames ?? [])].sort()) === JSON.stringify(["kijito_correct", "kijito_fade", "kijito_get", "kijito_recall", "kijito_remember", "kijito_startup"]));
+  check("runtime: seven tools registered", JSON.stringify([...(plugin.toolNames ?? [])].sort()) === JSON.stringify(["kijito_correct", "kijito_fade", "kijito_get", "kijito_recall", "kijito_remember", "kijito_startup", "kijito_update"]));
   check("runtime: hooks registered (before_prompt_build)", (plugin.hookCount ?? 0) >= 1, `hookCount=${plugin.hookCount}`);
   // OpenClaw records an install-time acceptance from 2026.12.1; older hosts have no such field (the
   // hooks still get conversation access, which the auto-recall checks below prove end to end).
@@ -165,16 +274,7 @@ try {
 
   // ---- 6. a real agent turn: auto-recall + a direct tool call ----------------
   const c2 = readConfig();
-  c2.models = {
-    providers: {
-      fake: {
-        baseUrl: model.url,
-        api: "openai-completions",
-        apiKey: "not-a-real-key",
-        models: [{ id: "fake-model", name: "Fake", reasoning: false, input: ["text"], contextWindow: 128000, maxTokens: 4096 }],
-      },
-    },
-  };
+  c2.models = fakeModels(model.url);
   c2.agents = { ...(c2.agents ?? {}), defaults: { ...(c2.agents?.defaults ?? {}), model: { primary: "fake/fake-model" } } };
   writeConfig(c2);
 
@@ -192,7 +292,8 @@ try {
   const firstReq = JSON.stringify(turnReqs[0] ?? {});
   check("auto-recall block reached the model on the first request", firstReq.includes("<kijito-memories>") && firstReq.includes("[memory 101]") && firstReq.includes("kijito_correct"));
   check("session catch-up reached the model on the first request", firstReq.includes("<kijito-catch-up>") && firstReq.includes("CURRENT STATE: testing the OpenClaw plugin"));
-  check("kijito tools were offered to the model", ["kijito_remember", "kijito_recall", "kijito_get", "kijito_correct", "kijito_fade", "kijito_startup"].every((n) => firstReq.includes(`"${n}"`)));
+  check("kijito tools were offered to the model", ["kijito_remember", "kijito_recall", "kijito_get", "kijito_correct", "kijito_fade", "kijito_startup", "kijito_update"].every((n) => firstReq.includes(`"${n}"`)));
+  check("the system prompt asks the agent to keep its current-state note current with kijito_update", firstReq.includes("keep one current-state note with the work in progress") && firstReq.includes("save it with kijito_update"));
   const toolMsg = (turnReqs[1]?.messages ?? []).find((m) => m.role === "tool");
   check("tool result carried Kijito's memories back to the model", JSON.stringify(toolMsg ?? "").includes("[101] The deploy script needs NODE_ENV=production"), JSON.stringify(toolMsg).slice(0, 300));
   const turnRecalls = kijito.calls.filter((c) => c.path === "/api/recall").slice(before.recall);
@@ -209,6 +310,47 @@ try {
   const req2 = JSON.stringify(model.requests[before2] ?? {});
   check("default (Tool Search) turn completes", turn2.status === 0, turn2.stderr.slice(0, 400));
   check("default (Tool Search) surface names the kijito tools", req2.includes("kijito_recall") && req2.includes("kijito_correct"));
+
+  // ---- 7b. kijito_update in a real turn: the note is edited in place and designated ----------
+  const model2 = await startFakeModel({
+    toolName: "kijito_update",
+    toolArgs: { id: "101", content: "CURRENT STATE: shipping the plugin. Next: run the live check." },
+    finalText: "Noted.",
+  });
+  const c3 = readConfig();
+  c3.models = fakeModels(model2.url);
+  writeConfig(c3);
+  const beforeU = kijito.calls.length;
+  const turnU = await oc(["agent", "exec", "Note where we are.", "--json", "--config-override", JSON.stringify({ tools: { toolSearch: false } })]);
+  let outU = {};
+  try {
+    outU = JSON.parse(turnU.stdout);
+  } catch {}
+  check(
+    "kijito_update turn: one successful tool call",
+    turnU.status === 0 && outU.toolSummary?.calls === 1 && outU.toolSummary?.failures === 0 && outU.toolSummary?.tools?.[0] === "kijito_update",
+    JSON.stringify(outU.toolSummary) + turnU.stderr.slice(0, 300),
+  );
+  const uCalls = kijito.calls.slice(beforeU).filter((c) => c.method === "PATCH" || c.path === "/api/persona/pointer");
+  check(
+    "kijito_update edited note 101 in place (PATCH content + persona) and made it the current-state note",
+    uCalls.length === 2 &&
+      uCalls[0].method === "PATCH" &&
+      uCalls[0].path === "/api/memory/101" &&
+      uCalls[0].auth &&
+      uCalls[0].body.persona === "it-agent" &&
+      uCalls[0].body.content === "CURRENT STATE: shipping the plugin. Next: run the live check." &&
+      uCalls[1].body.action === "set_pointer" &&
+      uCalls[1].body.memory_id === 101 &&
+      kijito.pointers.get("it-agent") === 101,
+    JSON.stringify(uCalls.map((c) => [c.method, c.path, c.body])),
+  );
+  const toolMsgU = JSON.stringify((model2.requests[1]?.messages ?? []).find((m) => m.role === "tool") ?? "");
+  check("kijito_update's result told the model the note's id", toolMsgU.includes("Current-state note: [101]"), toolMsgU.slice(0, 300));
+  model2.close();
+  const c4 = readConfig();
+  c4.models = fakeModels(model.url);
+  writeConfig(c4);
 
   // ---- 8. fail open: Kijito down ----------------------------------------------
   kijito.close();
@@ -271,6 +413,7 @@ try {
 } catch (err) {
   check("integration script ran to completion", false, err?.stack ?? String(err));
 } finally {
+  if (gateway) gateway.kill("SIGTERM");
   kijito.close();
   model.close();
   fs.writeFileSync(path.join(runDir, "transcript.json"), JSON.stringify(transcript, null, 1));

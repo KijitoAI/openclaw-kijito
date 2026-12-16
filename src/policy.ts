@@ -1,5 +1,5 @@
 // One authorization policy for every path into Kijito memory: the auto-recall and
-// capture hooks, the provider-neutral memory runtime, and all six agent tools.
+// capture hooks, the provider-neutral memory runtime, and all seven agent tools.
 //
 // Kijito memory belongs to the agent's owner. Who is asking is read only from
 // TRUSTED HOST CONTEXT that OpenClaw stamps on the call (never from tool
@@ -16,7 +16,7 @@
 //           recallInSharedConversations. unknown → only if the operator set
 //           allowUnknownAudience. An explicit senderIsOwner=false never reads private
 //           memory unless the operator opted into shared reads.
-//   write   (remember, correct, fade, store, auto-capture) owner only: owner-private
+//   write   (remember, correct, fade, update, store, auto-capture) owner only: owner-private
 //           audience, or unknown audience with a trusted senderIsOwner=true. Never in a
 //           shared conversation. The operator can allow unknown-audience writes with
 //           allowUnknownAudience.

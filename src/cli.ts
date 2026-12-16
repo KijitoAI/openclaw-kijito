@@ -34,7 +34,7 @@ export function registerKijitoCommands(program: CommandLike, deps: CliDeps): voi
   root
     .command("init")
     .description(
-      "Connect this agent to Kijito. With no key configured, signs the agent up and prints a claim link for its person; with a key, verifies it.",
+      "Connect this agent to Kijito. With no key configured, signs the agent up and prints a claim link for its person; with a key, verifies it. Then saves one memory and recalls it to check that memory works.",
     )
     .option("--name <name>", "Agent name shown to the person (default: the agent's name)")
     .option("--email <email>", "Also email the claim link to this address")

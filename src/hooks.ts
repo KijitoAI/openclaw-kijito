@@ -1,5 +1,7 @@
 // Turn hooks: auto-recall before each turn, a bounded catch-up on the first turn
-// of a session, and opt-in capture of facts the user explicitly asks to remember.
+// of a session, one system-prompt line about the current-state note, a visible
+// "memory is off" note when no key is configured, and opt-in capture of facts the
+// user explicitly asks to remember.
 //
 // Everything here fails open: if Kijito is slow or down, the turn goes ahead
 // without memory and one line is logged.
@@ -10,12 +12,39 @@ import { buildRecallBlock, buildStartupBlock } from "./format.js";
 import { decide } from "./policy.js";
 import { redact } from "./redact.js";
 
+/** The system-prompt line that asks the agent to keep its current-state note current (owner turns only). */
+export const STATE_NOTE_LINE =
+  "Kijito memory: keep one current-state note with the work in progress and the next step. " +
+  "When either changes, save it with kijito_update (pass the note's id if the catch-up shows one); " +
+  "the next session's catch-up shows it first.";
+
+/** What the person sees, once per session, when no Kijito key is configured. Contains nothing secret. */
+export const NO_KEY_NOTICE = "Kijito memory is off: run `openclaw kijito init` to turn it on.";
+
+/** Used only when the host cannot show NO_KEY_NOTICE itself: the agent says it instead. */
+export const NO_KEY_AGENT_LINE =
+  "Kijito memory is off for this agent because no API key is configured. In your first reply of this session, " +
+  "tell the person in one sentence: \"Kijito memory is off: run `openclaw kijito init` to turn it on.\"";
+
+/** How posting the no-key notice went: shown, the session ended first, or not shown (fall back to the agent). */
+export type NoticeOutcome = "posted" | "skipped" | "failed" | "unsupported";
+
 export interface HookDeps {
   cfg: KijitoPluginConfig;
   client: () => Promise<KijitoClient | undefined>;
   persona: (agentId?: string) => string;
   log: (line: string) => void;
   now?: () => number;
+  /**
+   * Shows NO_KEY_NOTICE in the session through the host (never to the model). With deliver, a session
+   * whose channel can deliver (a direct chat) also receives it; without, it stays in the transcript.
+   */
+  notifyNoKey?: (ctx: AgentContextLike, opts: { deliver: boolean }) => Promise<NoticeOutcome>;
+}
+
+export interface PromptBuildResult {
+  prependContext?: string;
+  appendSystemContext?: string;
 }
 
 export interface PromptBuildEvent {
@@ -37,11 +66,14 @@ export interface AgentContextLike {
 const MAX_QUERY_CHARS = 1000;
 const MAX_TRACKED_SESSIONS = 500;
 const STARTUP_FETCH_TIMEOUT_MS = 8000;
+const NOTICE_TIMEOUT_MS = 2000;
 
 export function createHooks(deps: HookDeps) {
   const { cfg } = deps;
-  /** Sessions whose first turn already happened. */
+  /** Sessions (by sessionMark) whose first turn already happened. */
   const startedSessions = new Set<string>();
+  /** Sessions already told that memory is off. */
+  const noticedSessions = new Set<string>();
   let warnedNoKey = false;
 
   const remember = (set: Set<string>, key: string) => {
@@ -62,30 +94,76 @@ export function createHooks(deps: HookDeps) {
       .then(async (client) => (client ? { text: await client.startup(persona, { timeoutMs: STARTUP_FETCH_TIMEOUT_MS }) } : {}))
       .catch((err) => ({ error: redact(err instanceof Error ? err.message : err) }));
 
-  const beforePromptBuild = async (
-    event: PromptBuildEvent,
-    ctx: AgentContextLike,
-  ): Promise<{ prependContext: string } | undefined> => {
-    if (!cfg.autoRecall && !cfg.startupOnSessionStart) return undefined;
+  /**
+   * No key: tell the person once per session. The notice holds no memory and nothing secret, so it is
+   * shown wherever the conversation is not known to be shared (a group, or someone other than the owner,
+   * who cannot run init anyway). The host shows it without the model; if it cannot, the agent says it.
+   */
+  const noKeyTurn = async (ctx: AgentContextLike): Promise<PromptBuildResult | undefined> => {
+    if (ctx.trigger === "heartbeat") return undefined;
+    const session = sessionMark(ctx);
+    if (!session || noticedSessions.has(session)) return undefined;
+    if (ctx.memoryAudience?.kind === "conversation") return undefined;
+    remember(noticedSessions, session);
+    const outcome: NoticeOutcome | "timeout" = deps.notifyNoKey
+      ? await withDeadline<NoticeOutcome | "timeout">(
+          deps.notifyNoKey(ctx, { deliver: true }).catch((): NoticeOutcome => "failed"),
+          NOTICE_TIMEOUT_MS,
+          "timeout",
+        )
+      : "unsupported";
+    // A notice still in flight may yet be shown; asking the agent too could say it twice.
+    if (outcome === "posted" || outcome === "skipped" || outcome === "timeout") return undefined;
+    return { appendSystemContext: NO_KEY_AGENT_LINE };
+  };
+
+  /**
+   * Session start, no key: post the notice to the new session's transcript, where the person's client
+   * shows it. Not delivered to a channel: who is in this session is not known yet, so nothing is sent
+   * into a group. This hook needs no conversation access, so it also works where OpenClaw does not let
+   * the turn hooks run (before `init` on hosts that do not record that access at install). The first
+   * turn posts again with the same key: OpenClaw keeps one row and, in a direct chat, delivers it.
+   */
+  const sessionStart = async (
+    event: { sessionId?: string; sessionKey?: string },
+    ctx: { agentId?: string; sessionId?: string; sessionKey?: string },
+  ): Promise<void> => {
+    if (!deps.notifyNoKey || (await deps.client())) return;
+    const target: AgentContextLike = {
+      agentId: ctx.agentId,
+      sessionId: ctx.sessionId ?? event.sessionId,
+      sessionKey: ctx.sessionKey ?? event.sessionKey,
+    };
+    await withDeadline<NoticeOutcome | "timeout">(
+      deps.notifyNoKey(target, { deliver: false }).catch((): NoticeOutcome => "failed"),
+      NOTICE_TIMEOUT_MS,
+      "timeout",
+    );
+  };
+
+  const beforePromptBuild = async (event: PromptBuildEvent, ctx: AgentContextLike): Promise<PromptBuildResult | undefined> => {
     const client = await deps.client();
     if (!client) {
       if (!warnedNoKey) {
         warnedNoKey = true;
         deps.log("kijito: no API key configured; memory is off until `openclaw kijito init` runs");
       }
-      return undefined;
+      return noKeyTurn(ctx);
     }
     if (ctx.trigger === "heartbeat") return undefined;
     // Same policy as the tools and the memory runtime, from the host-stamped hook context.
     if (!decide("read", ctx, cfg).allowed) return undefined;
+    // The current-state line goes only where the agent may write (the owner's private conversation).
+    const stateLine = decide("write", ctx, cfg).allowed ? STATE_NOTE_LINE : undefined;
+    if (!cfg.autoRecall && !cfg.startupOnSessionStart) return stateLine ? { appendSystemContext: stateLine } : undefined;
 
     const persona = deps.persona(ctx.agentId);
-    const sessionKey = ctx.sessionKey ?? ctx.sessionId;
+    const session = sessionMark(ctx);
     const deadline = cfg.recallTimeoutMs;
 
     let startupP: Promise<StartupOutcome> | undefined;
-    if (cfg.startupOnSessionStart && sessionKey && !startedSessions.has(sessionKey)) {
-      remember(startedSessions, sessionKey);
+    if (cfg.startupOnSessionStart && session && !startedSessions.has(session)) {
+      remember(startedSessions, session);
       startupP = fetchStartup(persona);
     }
 
@@ -122,7 +200,7 @@ export function createHooks(deps: HookDeps) {
       });
       if (b) blocks.push(b);
     }
-    if (blocks.length === 0) return undefined;
+    if (blocks.length === 0) return stateLine ? { appendSystemContext: stateLine } : undefined;
     try {
       ctx.hookInvocation?.assertActive?.();
     } catch {
@@ -130,7 +208,7 @@ export function createHooks(deps: HookDeps) {
     }
     // The audience may have changed while Kijito answered; never add memory to a turn that lost access.
     if (!decide("read", ctx, cfg).allowed) return undefined;
-    return { prependContext: blocks.join("\n\n") };
+    return { prependContext: blocks.join("\n\n"), ...(stateLine ? { appendSystemContext: stateLine } : {}) };
   };
 
   const agentEnd = async (
@@ -161,7 +239,15 @@ export function createHooks(deps: HookDeps) {
     deps.log(`kijito: auto-capture saved ${facts.length} explicit fact${facts.length === 1 ? "" : "s"}`);
   };
 
-  return { beforePromptBuild, agentEnd };
+  return { beforePromptBuild, sessionStart, agentEnd };
+}
+
+/**
+ * Which session a turn belongs to, for "first turn of a session". The session id comes first: `/new` and
+ * resets start a new session id under the same session key, and that new session gets its own catch-up.
+ */
+export function sessionMark(ctx: AgentContextLike): string | undefined {
+  return ctx.sessionId ?? ctx.sessionKey;
 }
 
 /** The user's current request, cleaned and bounded. Undefined when there is none. */

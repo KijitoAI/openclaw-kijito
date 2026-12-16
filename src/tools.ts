@@ -13,6 +13,7 @@ export const TOOL_NAMES = [
   "kijito_correct",
   "kijito_fade",
   "kijito_startup",
+  "kijito_update",
 ] as const;
 export type ToolName = (typeof TOOL_NAMES)[number];
 
@@ -49,6 +50,7 @@ export const TOOL_ACCESS: Record<ToolName, Access> = {
   kijito_correct: "write",
   kijito_fade: "write",
   kijito_startup: "read",
+  kijito_update: "write",
 };
 
 const ID_SCHEMA = {
@@ -219,6 +221,65 @@ export function createTools(deps: ToolDeps): KijitoTool[] {
       parameters: { type: "object", additionalProperties: false, properties: {} },
       execute: wrap("kijito_startup", async (_p, signal) => {
         return text(untrustedToolText("catch-up", await (await deps.client()).startup(deps.persona(), { timeoutMs: Math.max(timeoutMs, 20_000), signal })));
+      }),
+    },
+    {
+      name: "kijito_update",
+      label: "Kijito: update current state",
+      description:
+        "Updates this agent's current-state note in Kijito: one memory that says what the agent is doing now and " +
+        "what comes next, which the catch-up shows first at the start of each session. With an id, the note's text " +
+        "is replaced in place; without one, a new note is saved. Either way that note becomes the current-state " +
+        "note. Returns its id.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["content"],
+        properties: {
+          content: {
+            type: "string",
+            minLength: 1,
+            maxLength: 65536,
+            description: "The whole note: what is being done now and what comes next.",
+          },
+          id: { ...ID_SCHEMA, description: "The current-state note's id, as the catch-up shows it. Leave out to start a new note." },
+        },
+      },
+      execute: wrap("kijito_update", async (p, signal) => {
+        const content = requireString(p, "content");
+        const id = p.id === undefined || p.id === null || p.id === "" ? undefined : requireId(p);
+        // The designation sends the id as a JSON number; refuse one it cannot carry exactly, before any write.
+        if (id && !Number.isSafeInteger(Number(id))) throw new ParamError("'id' is too large to be a memory id.");
+        const client = await deps.client();
+        const persona = deps.persona();
+        const opts = { timeoutMs, signal };
+        const reply = id ? await client.update(id, { content, persona }, opts) : await client.remember({ content, persona }, opts);
+        const noteId = id ?? firstMemoryId(reply);
+        const saved = untrustedToolText("reply", reply);
+        if (!noteId) {
+          deps.log("kijito: kijito_update saved a note but the reply named no id");
+          return {
+            content: [{ type: "text", text: `${saved}\nkijito_update saved the note, but Kijito's reply named no memory id, so it was not made the current-state note.` }],
+            details: { ok: false, updated: true, designated: false },
+          };
+        }
+        try {
+          // The note was just written; the audience must still allow a write before the second one.
+          recheck("write", deps.caller, deps.policy);
+          await client.setPointer(noteId, persona, opts);
+        } catch (err) {
+          const why = err instanceof PolicyDenied || err instanceof KijitoError ? err.message : `Unexpected error: ${redact(err)}`;
+          deps.log(`kijito: kijito_update saved [${noteId}] but did not set it as the current-state note: ${redact(why)}`);
+          return {
+            content: [{ type: "text", text: `${saved}\nkijito_update saved note [${noteId}], but it was not made the current-state note. ${redact(why)}` }],
+            details: { ok: false, id: noteId, updated: true, designated: false, ...(err instanceof KijitoError ? { kind: err.kind, status: err.status } : {}) },
+          };
+        }
+        return text(`${saved}\nCurrent-state note: [${noteId}]. The catch-up shows it first in each new session.`, {
+          id: noteId,
+          created: !id,
+          designated: true,
+        });
       }),
     },
   ];

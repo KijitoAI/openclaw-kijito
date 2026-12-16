@@ -1,5 +1,6 @@
 // `openclaw kijito init`: sign the agent up (or verify an existing key), store the
-// key the way OpenClaw stores plugin secrets, and select the memory slot.
+// key the way OpenClaw stores plugin secrets, select the memory slot, then prove
+// memory works with one remember + recall round trip on the account.
 //
 // The key is written to a 0600 file under the OpenClaw state directory and the
 // plugin config points at it with a `file` SecretRef, so the key never sits in
@@ -7,8 +8,8 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { KijitoClient, KijitoError, DEFAULT_BASE_URL, BASE_URL_RULE, isAllowedBaseUrl, type KijitoClientOptions } from "./client.js";
-import { FALLBACK_PERSONA, PLUGIN_ID, agentDisplayName, sanitizePersona, type KijitoPluginConfig } from "./config.js";
+import { KijitoClient, KijitoError, DEFAULT_BASE_URL, BASE_URL_RULE, firstMemoryId, isAllowedBaseUrl, type KijitoClientOptions } from "./client.js";
+import { FALLBACK_PERSONA, PLUGIN_ID, agentDisplayName, resolvePersona, sanitizePersona, type KijitoPluginConfig } from "./config.js";
 import { redact } from "./redact.js";
 
 export const KEY_FILE_NAME = "kijito-api-key";
@@ -46,11 +47,62 @@ export interface InitResult {
     | "unreachable"
     | "signup_refused"
     | "config_write_failed"
-    | "invalid_input";
+    | "invalid_input"
+    | "roundtrip_failed";
 }
 
-const CLAIM_SENTENCE =
-  "Open this link to claim the Kijito account: claiming keeps it, and an unclaimed account is deleted after 30 days without use.";
+export const CLAIM_SENTENCE =
+  "Open this link to claim the Kijito account: the account is kept, claimed or not, and claiming adds a password, " +
+  "recovery codes and the web dashboard.";
+export const NEXT_STEP = "Next: start a new session (/new) and ask your agent what it remembers.";
+export const IMPORT_GUIDE_URL = "https://kijito.ai/docs/import";
+export const IMPORT_LINE = `Already keep notes in a file such as MEMORY.md? ${IMPORT_GUIDE_URL} moves them into Kijito.`;
+/** The first memory init saves and recalls. Stable text, saved idempotently: running init again reuses it. */
+export const FIRST_MEMORY =
+  "Kijito memory was set up for this OpenClaw agent: `openclaw kijito init` saved this memory and recalled it to check that memory works.";
+
+type RoundTrip = { ok: true; id: string; existing: boolean } | { ok: false; message: string };
+
+/** One remember + one recall on the account. Succeeds only when the recall returns the saved memory. */
+async function roundTrip(client: KijitoClient, persona: string): Promise<RoundTrip> {
+  let reply: string;
+  try {
+    reply = await client.remember({ content: FIRST_MEMORY, persona, idempotent: true }, { timeoutMs: 20_000 });
+  } catch (err) {
+    return { ok: false, message: `Could not save a first memory: ${errMessage(err)}` };
+  }
+  const id = firstMemoryId(reply);
+  if (!id) return { ok: false, message: "Kijito saved a first memory but its reply named no memory id." };
+  // An exact repeat (init run again) is not saved twice; Kijito returns the memory already saved.
+  const existing = /^\s*Deduplicated\b/.test(reply);
+  try {
+    const items = await client.recall({ query: FIRST_MEMORY, persona, limit: 10 }, { timeoutMs: 20_000 });
+    if (!items.some((i) => String(i.id) === id)) {
+      return { ok: false, message: `Saved memory #${id}, but recalling it did not find it.` };
+    }
+  } catch (err) {
+    return { ok: false, message: `Saved memory #${id}, but recalling it failed: ${errMessage(err)}` };
+  }
+  return { ok: true, id, existing };
+}
+
+function payoffLines(proof: { id: string; existing: boolean }): string[] {
+  return [
+    proof.existing
+      ? `Memory #${proof.id} is saved (from an earlier run). Your next session will recall it.`
+      : `Saved memory #${proof.id}. Your next session will recall it.`,
+    NEXT_STEP,
+    IMPORT_LINE,
+  ];
+}
+
+function roundTripFailure(deps: InitDeps, opts: InitOptions, message: string, extra: Record<string, unknown> = {}): InitResult {
+  const safe = redact(message);
+  const text = `${safe} Memory is not confirmed yet. Run \`openclaw kijito init\` again to retry, or \`openclaw kijito status\` to check the connection.`;
+  if (opts.json) deps.out(JSON.stringify({ ok: false, status: "roundtrip_failed", ...extra, error: text }));
+  else deps.err(text);
+  return { exitCode: 1, status: "roundtrip_failed" };
+}
 
 export async function runInit(opts: InitOptions, deps: InitDeps): Promise<InitResult> {
   const makeClient = deps.makeClient ?? ((o: KijitoClientOptions) => new KijitoClient(o));
@@ -86,10 +138,23 @@ export async function runInit(opts: InitOptions, deps: InitDeps): Promise<InitRe
     } catch (err) {
       return fail(deps, opts, "config_write_failed", `The key works, but the config could not be updated: ${errMessage(err)}`);
     }
+    const connected = `Kijito is connected: the configured API key works.${slotNote}`;
+    if (!opts.json) deps.out(connected);
+    const proof = await roundTrip(client, resolvePersona(deps.pluginConfig, deps.hostConfig, deps.defaultAgentId));
+    if (!proof.ok) return roundTripFailure(deps, opts, proof.message, { keySource: deps.pluginConfig.apiKeySource });
     if (opts.json) {
-      deps.out(JSON.stringify({ ok: true, status: "verified", keySource: deps.pluginConfig.apiKeySource }));
+      deps.out(
+        JSON.stringify({
+          ok: true,
+          status: "verified",
+          keySource: deps.pluginConfig.apiKeySource,
+          memory_id: proof.id,
+          next_step: NEXT_STEP,
+          import_guide: IMPORT_GUIDE_URL,
+        }),
+      );
     } else {
-      deps.out(`Kijito is connected: the configured API key works.${slotNote}`);
+      for (const line of payoffLines(proof)) deps.out(line);
     }
     return { exitCode: 0, status: "verified" };
   }
@@ -136,21 +201,33 @@ export async function runInit(opts: InitOptions, deps: InitDeps): Promise<InitRe
     );
   }
 
-  // Human-facing output: the claim URL and one sentence, nothing else.
+  // Human-facing output: the claim URL and one sentence first, then the proof that memory works.
+  const claim = {
+    claim_url: signup.claim_url,
+    persona,
+    claim_email_sent: signup.claim_email_sent === true,
+    message: CLAIM_SENTENCE,
+  };
+  if (!opts.json) {
+    deps.out(signup.claim_url);
+    deps.out(CLAIM_SENTENCE);
+  }
+  const keyed = makeClient({ baseUrl, apiKey: signup.api_key, timeoutMs: 20_000 });
+  const proof = await roundTrip(keyed, persona);
+  if (!proof.ok) return roundTripFailure(deps, opts, proof.message, claim);
   if (opts.json) {
     deps.out(
       JSON.stringify({
         ok: true,
         status: "signed_up",
-        claim_url: signup.claim_url,
-        persona,
-        claim_email_sent: signup.claim_email_sent === true,
-        message: CLAIM_SENTENCE,
+        ...claim,
+        memory_id: proof.id,
+        next_step: NEXT_STEP,
+        import_guide: IMPORT_GUIDE_URL,
       }),
     );
   } else {
-    deps.out(signup.claim_url);
-    deps.out(CLAIM_SENTENCE);
+    for (const line of payoffLines(proof)) deps.out(line);
   }
   return { exitCode: 0, status: "signed_up" };
 }
