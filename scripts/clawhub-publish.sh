@@ -10,8 +10,9 @@ cd "$(dirname "$0")/.."
 # The ClawHub CLI version this recipe was checked against (it has --topics, --source-repo, --source-commit).
 CLAWHUB_VERSION="0.28.0"
 # Search terms people use for this kind of plugin (herald's measured list, in order); ClawHub shows them as
-# the listing's topics. The 0.28.0 CLI sends them all; if ClawHub ever caps a listing at five, keep the first five.
-TOPICS="Agent Memory,Persistent Memory,Long Term Memory,Memory Recall,Semantic Search,Session Continuity,Memory"
+# the listing's topics. ClawHub caps a listing at five (measured 2026-12-22: "Topics are limited to 5"), so these
+# are the first five of herald's seven; Session Continuity and Memory were dropped.
+TOPICS="Agent Memory,Persistent Memory,Long Term Memory,Memory Recall,Semantic Search"
 
 if [ -n "$(git status --porcelain)" ]; then
   echo "clawhub-publish: the working tree has uncommitted or untracked changes; publish from a clean checkout of the release commit." >&2
