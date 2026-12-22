@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // ONE live round trip against production Kijito, through the plugin's own code
 // (built dist/): sign up a throwaway agent, remember → recall → correct → recall,
-// fade, auto-recall injection, then delete the account with its claim secret and
-// confirm the key is refused.
+// fade, update (current-state note: new, edited, another id refused), the auto catch-up of a new
+// session (opens with the note's id), auto-recall injection, then delete the account with its claim
+// secret and confirm the key is refused.
 //
 // Prints statuses only. The key and claim secret are written to 0600 files in a
 // scratch directory and never printed; the files are deleted at the end.
@@ -147,7 +148,63 @@ try {
   const rec3 = await tools.kijito_recall.execute("q3", { query: "temporary note about a parking spot", limit: 5 });
   check("kijito_fade removes a memory from recall", fd.details.ok === true && !rec3.details.ids.includes(fadeId), `faded ${fadeId}`);
 
-  check("no tool logged a failure", logs.length === 0, logs.length ? `${logs.length} lines` : "");
+  // ---- kijito_update: a current-state note, designated, then edited in place; nothing else --------
+  const up1 = await tools.kijito_update.execute("u1", { content: "CURRENT STATE: OpenClaw plugin live test, first note. Next: decline this account." });
+  const noteId = up1.details.id;
+  check("kijito_update with no note yet → new note, designated", up1.details.ok === true && /^\d+$/.test(noteId ?? "") && up1.details.created === true && up1.details.designated === true, `id ${noteId}`);
+  const up2 = await tools.kijito_update.execute("u2", { id: noteId, content: "CURRENT STATE: OpenClaw plugin live test, note edited in place. Next: decline this account." });
+  check("kijito_update with the note's id → edited in place (PATCH)", up2.details.ok === true && up2.details.id === noteId && up2.details.created === false);
+  const up3 = await tools.kijito_update.execute("u3", { id: newId, content: "CURRENT STATE: this must not land." });
+  check(
+    "kijito_update with another memory's id → refused before any write",
+    up3.details.ok === false && up3.details.reason === "not_current_state_note" && textOf(up3).includes(`current-state note [${noteId}]`),
+  );
+  const up4 = await tools.kijito_update.execute("u4", { content: "CURRENT STATE: OpenClaw plugin live test, edited again without the id. Next: decline this account." });
+  check("kijito_update without an id → the same note edited in place", up4.details.ok === true && up4.details.id === noteId && up4.details.created === false);
+  const st2 = await tools.kijito_startup.execute("s2", {});
+  check("kijito_startup shows the edited current-state note", textOf(st2).includes("edited again without the id") && textOf(st2).includes(`[${noteId}]`), `${textOf(st2).length} chars`);
+  const got2 = await tools.kijito_get.execute("g2", { id: newId });
+  check("the memory kijito_update refused is unchanged", got2.details.ok === true && !textOf(got2).includes("this must not land"));
+
+  // ---- the automatic catch-up of a new session opens with the note (default budget) ---------------
+  // A longer wait than the 2.5 s default, so a slow catch-up on prod does not hide what this checks: its shape.
+  const cfg2 = parseConfig({ apiKey, baseUrl: BASE, startupOnSessionStart: true, recallTimeoutMs: 8000 }, {});
+  const hooks2 = createHooks({ cfg: cfg2, client: async () => client, persona: () => PERSONA, log: () => {} });
+  const inj2 = await hooks2.beforePromptBuild({ prompt: "Where were we?" }, { ...OWNER, sessionKey: "live-2", sessionId: "live-2" });
+  const catchUp = (inj2?.prependContext ?? "").split("</kijito-catch-up>")[0];
+  // The same at the DEFAULT settings (2.5 s deadline): a late catch-up must reach the model on the next turn.
+  const cfg3 = parseConfig({ apiKey, baseUrl: BASE, startupOnSessionStart: true }, {});
+  const hooks3 = createHooks({ cfg: cfg3, client: async () => client, persona: () => PERSONA, log: () => {} });
+  const live3 = { ...OWNER, sessionKey: "live-3", sessionId: "live-3" };
+  const t3 = Date.now();
+  let inj3 = await hooks3.beforePromptBuild({ prompt: "Where were we?" }, live3);
+  const firstTurnMs = Date.now() - t3;
+  let lateTurn = false;
+  if (!(inj3?.prependContext ?? "").includes("<kijito-catch-up>")) {
+    lateTurn = true;
+    await new Promise((r) => setTimeout(r, 9000)); // the catch-up's own 8 s limit, plus margin
+    inj3 = await hooks3.beforePromptBuild({ prompt: "And now?" }, live3);
+  }
+  const catchUp3 = (inj3?.prependContext ?? "").split("</kijito-catch-up>")[0];
+  check(
+    "at the default 2.5 s deadline the note reaches the model by the session's second turn at the latest",
+    catchUp3.split("\n")[2] === `Current-state note: [${noteId}]` && catchUp3.includes("edited again without the id"),
+    `${lateTurn ? "shown on the second turn" : "shown on the first turn"}, first turn ${firstTurnMs} ms`,
+  );
+  check(
+    "a new session's auto catch-up opens with 'Current-state note: [id]' and the note text, within startupMaxChars",
+    catchUp.split("\n")[2] === `Current-state note: [${noteId}]` && catchUp.includes("edited again without the id") && catchUp.length + 18 <= cfg2.startupMaxChars,
+    `${catchUp.length + 18} chars`,
+  );
+
+  // The deliberate refusal above (u3) logs exactly one line; anything else is a real failure.
+  const expectedLog = "kijito: kijito_update refused (not_current_state_note)";
+  const unexpected = logs.filter((l) => l !== expectedLog);
+  check(
+    "no tool logged a failure (only the deliberate kijito_update refusal, once)",
+    unexpected.length === 0 && logs.length === 1,
+    `${logs.length} lines${unexpected.length ? `; unexpected: ${unexpected.map(redact).join(" | ")}` : ""}`,
+  );
 
   // ---- delete the account with its claim secret ------------------------------
   deleted = await decline();

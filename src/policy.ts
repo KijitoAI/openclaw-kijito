@@ -1,5 +1,5 @@
 // One authorization policy for every path into Kijito memory: the auto-recall and
-// capture hooks, the provider-neutral memory runtime, and all six agent tools.
+// capture hooks, the provider-neutral memory runtime, and all seven agent tools.
 //
 // Kijito memory belongs to the agent's owner. Who is asking is read only from
 // TRUSTED HOST CONTEXT that OpenClaw stamps on the call (never from tool
@@ -16,7 +16,7 @@
 //           recallInSharedConversations. unknown → only if the operator set
 //           allowUnknownAudience. An explicit senderIsOwner=false never reads private
 //           memory unless the operator opted into shared reads.
-//   write   (remember, correct, fade, store, auto-capture) owner only: owner-private
+//   write   (remember, correct, fade, update, store, auto-capture) owner only: owner-private
 //           audience, or unknown audience with a trusted senderIsOwner=true. Never in a
 //           shared conversation. The operator can allow unknown-audience writes with
 //           allowUnknownAudience.
@@ -33,13 +33,21 @@ export interface TrustedCallerContext {
   memoryAudience?: { kind: string; agentId?: string };
   senderIsOwner?: boolean;
   assertMemoryAudienceCurrent?: () => void;
+  /** The host's live check that this tool call and the plugin are still current (tool calls only). */
+  assertInvocationCurrent?: () => void;
 }
 
 export type PolicyConfig = Pick<KijitoPluginConfig, "recallInSharedConversations" | "allowUnknownAudience">;
 
 export type Decision = { allowed: true } | { allowed: false; reason: DenyReason; message: string };
 
-export type DenyReason = "shared_conversation" | "not_owner" | "unknown_audience" | "audience_mismatch" | "stale_audience";
+export type DenyReason =
+  | "shared_conversation"
+  | "not_owner"
+  | "unknown_audience"
+  | "audience_mismatch"
+  | "stale_audience"
+  | "stale_invocation";
 
 const CONFIG_PREFIX = "plugins.entries.kijito.config";
 
@@ -53,6 +61,11 @@ export function decide(access: Access, ctx: TrustedCallerContext, cfg: PolicyCon
     ctx.assertMemoryAudienceCurrent?.();
   } catch {
     return deny("stale_audience", `${what} is not available: this conversation's session changed while the request was running.`);
+  }
+  try {
+    ctx.assertInvocationCurrent?.();
+  } catch {
+    return deny("stale_invocation", `${what} is not available: this tool call is no longer current (its turn ended or the plugin was reloaded).`);
   }
 
   if (access === "read") {

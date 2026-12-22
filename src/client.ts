@@ -52,7 +52,7 @@ export function httpErrorMessage(status: number): string {
                       : "the request failed";
   return `Kijito answered ${status}: ${what}`;
 }
-export const USER_AGENT = "Mozilla/5.0 (compatible; openclaw-kijito/0.1.7)";
+export const USER_AGENT = "Mozilla/5.0 (compatible; openclaw-kijito/0.1.8)";
 
 export type KijitoErrorKind = "http" | "timeout" | "network" | "no_key" | "bad_response" | "invalid_input";
 
@@ -183,6 +183,22 @@ export class KijitoClient {
 
   async fade(id: string, persona: string, opts?: RequestOptions): Promise<string> {
     return resultText(await this.request("POST", `/api/memory/${encodeURIComponent(id)}/fade`, { persona }, opts));
+  }
+
+  /** Edits a memory's text in place (REST PATCH /api/memory/{id}); Kijito checks it is the persona's own. */
+  async update(id: string, args: { content: string; persona: string }, opts?: RequestOptions): Promise<string> {
+    const body = { content: args.content, persona: args.persona };
+    return resultText(await this.request("PATCH", `/api/memory/${encodeURIComponent(id)}`, body, opts));
+  }
+
+  /** Makes a memory the persona's current-state note, which kijito_startup shows first. */
+  async setPointer(id: string, persona: string, opts?: RequestOptions): Promise<string> {
+    const memoryId = Number(id);
+    if (!/^\d{1,19}$/.test(id) || !Number.isSafeInteger(memoryId)) {
+      throw new KijitoError("invalid_input", "A memory id is digits only, e.g. \"1234\".");
+    }
+    const body = { action: "set_pointer", persona, memory_id: memoryId };
+    return resultText(await this.request("POST", "/api/persona/pointer", body, opts));
   }
 
   /** kijito_startup over MCP (stateless Streamable HTTP; plain JSON-RPC POST). */

@@ -2,7 +2,7 @@
   "id": "kijito",
   "name": "Memory (Kijito)",
   "description": "Kijito memory for OpenClaw: the agent saves atomic memories, recalls them by meaning after a reset, and corrects the ones that turn out wrong. Hosted by Arcada Labs at kijito.ai.",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "kind": "memory",
   "categories": [
     "memory"
@@ -24,7 +24,8 @@
       "kijito_get",
       "kijito_correct",
       "kijito_fade",
-      "kijito_startup"
+      "kijito_startup",
+      "kijito_update"
     ],
     "conversationAccess": [
       "read"
@@ -78,6 +79,14 @@
         "full"
       ],
       "replaySafe": true
+    },
+    "kijito_update": {
+      "profiles": [
+        "coding",
+        "messaging",
+        "full"
+      ],
+      "sideEffecting": true
     }
   },
   "configContracts": {

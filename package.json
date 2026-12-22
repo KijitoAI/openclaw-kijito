@@ -1,6 +1,6 @@
 {
   "name": "kijito-openclaw",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "type": "module",
   "description": "Persistent agent memory for OpenClaw: recalls by meaning, corrects stale facts, and your agent signs itself up in one command.",
   "license": "Apache-2.0",
