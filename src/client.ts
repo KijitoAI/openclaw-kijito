@@ -52,7 +52,7 @@ export function httpErrorMessage(status: number): string {
                       : "the request failed";
   return `Kijito answered ${status}: ${what}`;
 }
-export const USER_AGENT = "Mozilla/5.0 (compatible; openclaw-kijito/0.1.7)";
+export const USER_AGENT = "Mozilla/5.0 (compatible; openclaw-kijito/0.1.8)";
 
 export type KijitoErrorKind = "http" | "timeout" | "network" | "no_key" | "bad_response" | "invalid_input";
 
