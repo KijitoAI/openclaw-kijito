@@ -197,7 +197,14 @@ try {
     `${catchUp.length + 18} chars`,
   );
 
-  check("no tool logged a failure", logs.length === 0, logs.length ? `${logs.length} lines` : "");
+  // The deliberate refusal above (u3) logs exactly one line; anything else is a real failure.
+  const expectedLog = "kijito: kijito_update refused (not_current_state_note)";
+  const unexpected = logs.filter((l) => l !== expectedLog);
+  check(
+    "no tool logged a failure (only the deliberate kijito_update refusal, once)",
+    unexpected.length === 0 && logs.length === 1,
+    `${logs.length} lines${unexpected.length ? `; unexpected: ${unexpected.map(redact).join(" | ")}` : ""}`,
+  );
 
   // ---- delete the account with its claim secret ------------------------------
   deleted = await decline();
